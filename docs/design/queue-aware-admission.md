@@ -760,13 +760,44 @@ in the wait policy are for direct callers.
 #### Known limit: requests that need several contended cells
 
 A request that needs cells A and B starts only when both have room in the
-same step. Requests that need only A can keep taking A whenever it frees,
-and the request can wait forever. Lines with the same cells are not
-affected, and neither is the common case of one shared limit plus a
-per-key bucket. A fix would let the oldest request keep the room it has
-while it waits for the rest, which risks deadlock, and brings back the
-undo that this design removes. This limit is accepted, and this design
-does not include a fix.
+same step, and it holds neither while it waits. So it can wait until its
+timeout when two things stay true together:
+
+- requests that don't need B keep A full, and
+- requests that don't need A take B's room as it appears.
+
+**Not affected:**
+
+- Lines with the same cells. They are served in rank order.
+- A request whose second cell is used only by its own line, for example
+  one shared limit plus a bucket per tenant, when every request of a
+  tenant draws from the same cells. A token that arrives while the line
+  waits on the limit stays for that line, as long as it is not given back
+  first (see open question 1).
+
+**Affected: two splits that cross.** Take a limit with a partition per
+priority, and a bucket per site. A bulk request for site `s` needs the
+bulk partition and the bucket of `s`. While other sites keep the bulk
+partition full, the line waits on the partition. Meanwhile interactive
+requests for `s` wait on the bucket, and are served the moment its tokens
+arrive. When the partition frees, the bucket is empty, so the line moves
+to the bucket, and the partition's room goes to another site. The bulk
+requests for `s` are passed again and again, and time out, while every
+other request flows.
+
+Today's limiter has no guarantee here either. But it is retried on each
+release, takes its partition slot first, and then asks Redis, so it gets
+a token whenever one is there at that moment. This design hands tokens to
+the requests that wait on the bucket as soon as they arrive, so the
+crossing request does worse than it does today.
+
+**A possible fix: hold room in list order.** A request that has been
+passed too often takes the room of its earlier cells, in the order of the
+capacity list, and keeps it while it waits for the later ones. A fixed
+order means no deadlock. The costs: held room is unused for a while, which
+gives up "room is never left unused", and a request that leaves while it
+holds room must give it back, which is the undo that "check, then take"
+removes. This design does not include it. See open question 5.
 
 ### 3. Remote capacities: leases
 
@@ -861,6 +892,10 @@ capacities, and a default wait policy that refuses at once:
 - `acquire` takes `(context, signal)`, as every admitter does. Today's
   `acquire({ context, signal })` goes away in the same breaking release.
   There is no second form.
+- `bypassResolver` goes away, with its special permit and the `bypassed`
+  metric status. To skip the limiter for a request, don't call it. The
+  HTTP builder keeps `bypassResolver`, `bypassLimitByHeader`, and
+  `bypassLimitByMethod`, and its middleware does exactly that.
 - `withLimiter`, `makeLimitedFunction`, the HTTP middleware, and the
   factories keep their shapes.
 
@@ -983,7 +1018,7 @@ same repo.
 
 | Today | After |
 | --- | --- |
-| `Limiter`, `LimitAllotment` | Kept. `Limiter` is an admitter, and `LimitAllotment` is `CallPermit`. `acquire({ context, signal })` becomes `acquire(context, signal)`. |
+| `Limiter`, `LimitAllotment` | Kept. `Limiter` is an admitter, and `LimitAllotment` is `CallPermit`. `acquire({ context, signal })` becomes `acquire(context, signal)`. `bypassResolver` is removed: don't call the limiter for such a request. |
 | `AcquireStrategy`, `AllotmentReservation` | Replaced by `Capacity` and `Cell`. There is no adapter: a custom strategy is rewritten as a `Capacity`. |
 | `SemaphoreStrategy`, `PartitionedStrategy` | `adaptiveConcurrency()`, without and with `partitions`. |
 | `RedisTokenBucketStrategy` (`inner`, `appliesTo`) | `redisBucket()` in the `capacities` list. |
@@ -1093,7 +1128,11 @@ Earlier drafts had these parts. All were dropped:
 ## Open questions
 
 1. **Leases.** How long an unused token stays before it is given back. How
-   long the bucket fails open, and how it tries again. Whether the Redis
+   long the bucket fails open, and how it tries again. A token must not be
+   given back while a line that needs the cell still waits on another
+   cell, or that line can be passed each time it comes back. The waiting
+   count can't tell the cell this, which is the same gap as in question
+   3. Whether the Redis
    bucket should get an option to fetch ahead (see "Remote capacities:
    leases").
 2. **The Redis script.** Granting up to `n` tokens changes the script that
@@ -1111,3 +1150,10 @@ Earlier drafts had these parts. All were dropped:
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
    `CallPermit.bound?(itemCount)`. Wait for a consumer?
+5. **Requests that are passed again and again.** The known limit hits two
+   splits that cross, such as a partition per priority and a bucket per
+   site, which the monorepo uses. Is a timeout for the crossing requests
+   acceptable there? If not, design "hold room in list order" (see "Known
+   limit"), and decide when a request starts to hold: after a number of
+   passes, or after a time. Measure it first, with a benchmark case for
+   crossing splits under load.
