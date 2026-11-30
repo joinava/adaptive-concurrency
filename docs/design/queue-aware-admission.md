@@ -218,7 +218,8 @@ type Cell<Context> = {
    * - `start(now)`: the call starts now. It returns the call's permit,
    *   as `takeRoom` would.
    * - `release()`: the call never started. The room is free again, and
-   *   the cell records no call.
+   *   the cell records no call. The capacity signals, as it does after a
+   *   permit's release.
    *
    * A cell without this method can't be reserved. See "Reservations".
    */
@@ -492,7 +493,8 @@ Two things are a change:
 - **A capacity signals**, through `handleCellsChanged`.
 
 A request that leaves (abort, deadline, refusal) is not a change, because
-it gives no room back. When two requests have the same rank, the one that
+it gives no room back. The one exception is a request with reservations:
+it releases them when it leaves, and the capacity then signals. When two requests have the same rank, the one that
 arrived first goes first.
 
 The goals follow from the rule:
@@ -937,11 +939,28 @@ stays.
 
 > A request may take a cell's room only if no claim on that cell belongs
 > to a request that is more than `maxRankGap` ahead of it in rank. When
-> there is such a claim, its owner first takes every cell that it has a
-> claim on, as a reservation. A reservation ends only when its request
-> starts or leaves.
+> there is such a claim, its owner first reserves the cells that it has a
+> claim on, in the order of the capacity list. A reservation ends only
+> when its request starts or leaves.
 
-Then the first request takes the room that is left, if any.
+Then the request that was stopped takes the room that is left, if any.
+
+The details that make the result exact:
+
+- **In list order, and no further than the first cell that can't be
+  reserved.** The owner reserves its claimed cells one by one, in the
+  order of the capacity list. It stops at the first one that it can't
+  reserve: the cell has `maxReservedPerCell` reservations already, or it
+  has no `reserveRoom`. Its claims on that cell and on the later ones
+  stop no one. So a request's reservations are always the first of its
+  cells, with no gap, and "No deadlock" below depends on that.
+- **A reservation is a take.** So the rule applies to it too: a request
+  may not reserve a cell that a request more than `maxRankGap` ahead of
+  it has a claim on. That request reserves first.
+- **Several claims.** When the claims of several requests stop one
+  request, their owners reserve in rank order.
+- **Equal ranks** go by arrival, here as everywhere. So at most one
+  request is first for a cell.
 
 Why each part is as it is:
 
@@ -952,8 +971,6 @@ Why each part is as it is:
 - **`maxRankGap` says which passes are allowed.** A request a little
   behind may still go first. A request far behind may not. The gap is in
   the rank's own terms, so it follows the order that the rank gives.
-  Under `lifo()` a new request has the smallest rank, so no claim ever
-  stops it, which is what `lifo()` asks for.
 - **The check is made on every take**, on the fast path too. A request
   that arrives when A has room would otherwise take it with no look at
   the requests that wait on B.
@@ -964,12 +981,21 @@ Why each part is as it is:
   many requests that each wait on a different blocked cell could reserve all
   of one shared cell between them, and block requests that can start.
 
-**What bounds a reservation.** A request reserves only when it is first for
-its blocking cell B. So it waits for about one release of B, plus one for
-each request that arrives with a smaller rank while it waits. Under `fifo()`
-there are none. Under `priority()`, only requests that join within the aging
-time can have a smaller rank. A request that leaves (timeout, abort) ends
-its reservations too.
+**What bounds a reservation.** A request reserves only when it is first
+for its blocking cell B. So it waits for about one release of B, plus one
+for each request that goes ahead of it on B after that. A reservation is
+kept when its request stops being first. This is expected: the rank says
+that those requests go first, and the reservation only keeps requests far
+behind from taking A.
+
+- **Under `fifo()`** no later request has a smaller rank, so nothing goes
+  ahead.
+- **Under `priority()`** a request of a higher level that joins within
+  the aging time has a smaller rank. So a reservation can last for about
+  the aging time, while such requests keep arriving for B.
+- **Under `lifo()`** every newer request has a smaller rank. So nothing
+  bounds a reservation but its request's timeout.
+- **A request that leaves** (timeout, abort) ends its reservations.
 
 **No deadlock.** A request reserves only cells that come before the cell it
 waits on, in the order of the capacity list. A deadlock needs a ring of
@@ -979,15 +1005,15 @@ a ring can't do that.
 
 **An example.** Cells A and B each allow one call, and the list is [A, B].
 Ranks are join times in milliseconds, and `maxRankGap` is 100. R1 needs A
-and B. Requests named S need A. Requests named T and U need B. At the start,
+and B. Requests named S need A. Requests named U need B. At the start,
 A is free, B runs a call until 300, and U1 (rank -10) waits on B.
 
 | Time | Event | What the admitter does |
 | --- | --- | --- |
 | 0 | R1 arrives. | A has room, and B is blocked. R1 waits on B. |
 | 200 | S2 arrives. | U1 is ahead of R1 for B, so R1 has no claim on A. S2 takes A. |
-| 300 | B's call ends. | U1 starts on B. Now R1 is first for B, and has a claim on A. |
-| 350 | S2's call ends. | A is free. No line waits on A. |
+| 300 | B's call ends. | U1 starts on B. Now R1 is first for B. A is full, so R1 has no claim on it yet. |
+| 350 | S2's call ends. | A is free, and no request takes it. Now R1 has a claim on A. |
 | 400 | S3 arrives. | S3 is 400 behind R1, which is more than 100. R1 reserves A. S3 waits on A. |
 | 500 | U1's call ends. | R1 can start: B has room, and R1 has a reservation on A. R1 starts. |
 
@@ -999,9 +1025,12 @@ nothing would bound how often that repeats.
 in rank order. For each request that can start:
 
 1. For each cell that the request would take, find the claims that stop
-   it. The owner of each takes the cells it has a claim on, while
-   `maxReservedPerCell` allows.
-2. If the request can still start, grant it.
+   it. Their owners reserve, in rank order, as "The rule for
+   reservations" says.
+2. A reservation changes which requests are first for a cell, so it can
+   make new claims. Repeat step 1 until no claim stops the request, or
+   the request can no longer start.
+3. If the request can still start, grant it.
 
 **In the index.** At most one request has claims because of a given blocked
 cell: the first request of the first line that waits on it. So the admitter
@@ -1359,7 +1388,9 @@ same repo.
   error, and keeps serving, so one fault doesn't stall a line. When
   `takeRoom` throws for a request's later cell, the admitter has taken the
   earlier ones already. It releases their permits with `releaseAndIgnore`
-  before it refuses the request.
+  before it refuses the request. The same goes for `reserveRoom` and for
+  a reservation's `start`: the admitter releases what the request has
+  reserved or taken, and refuses it.
 - **Code in a cell runs in another call's async context.** A serve runs
   inside the release that freed the room. So `takeRoom`, for a request
   that waited, runs in the async context of the call that ended, and not
