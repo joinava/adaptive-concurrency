@@ -149,7 +149,7 @@ waiting sets and for items.
 dispatcher, or a direct caller          admitter
   asks for a permit ───────────►  lines of requests, by rank
   gets a permit ◄──────────────   wait policy
-  releases the permit ─────────►        │ hasRoom / take / onCellsChanged
+  releases the permit ─────────►        │ hasRoom / take / handleCellsChanged
                                         ▼
                          capacities: [adaptiveConcurrency(...),
                                       redisBucket(fleet),
@@ -159,6 +159,18 @@ dispatcher, or a direct caller          admitter
 ### 1. Capacities and cells
 
 ```ts
+/**
+ * Makes a capacity for one admitter. The admitter calls it once, with the
+ * function that the capacity calls to signal room.
+ *
+ * The capacity calls `handleCellsChanged` once per event, with every cell
+ * that may have got room: after a release, a limit increase, or new
+ * tokens.
+ */
+type MakeCapacity<Context> = (
+  handleCellsChanged: (cells: readonly Cell<Context>[]) => void,
+) => Capacity<Context>;
+
 type Capacity<Context> = {
   /**
    * The cell that this context belongs to, or `undefined` when this
@@ -166,18 +178,6 @@ type Capacity<Context> = {
    * object comes back for every context of the cell.
    */
   cellOf(context: Context): Cell<Context> | undefined;
-
-  /**
-   * Stores a listener, and returns a function that removes it. The
-   * capacity calls the listener once per event, with every cell that may
-   * have got room: after a release, a limit increase, or new tokens.
-   *
-   * A capacity has at most one listener. A second call, while the first
-   * listener is still stored, throws. See "One capacity, one admitter".
-   */
-  onCellsChanged(
-    listener: (cells: readonly Cell<Context>[]) => void,
-  ): () => void;
 };
 
 type Cell<Context> = {
@@ -301,7 +301,7 @@ the admitter holds it. See "Permits and release".
 A capacity and the users of its cells signal each other, in opposite
 directions. The two signals are separate, and neither needs the other:
 
-- **Room, from the capacity to its listener:** `onCellsChanged`.
+- **Room, from the capacity to its admitter:** `handleCellsChanged`.
 - **Waiting count, from a user to a cell:** `recordWaitingCountChange`.
 
 **The room signal names every cell, in one call.** One event can give room
@@ -318,25 +318,45 @@ cell named would take the room, whatever the ranks.
   the cells that no line waits on.
 
 **When a capacity may signal.** The admitter may call `hasRoom` and
-`take` on the cells before the listener returns. So the capacity calls its
-listener last, after its own state is up to date. This differs from PR
+`take` on the cells before `handleCellsChanged` returns. So the capacity
+calls it last, after its own state is up to date. This differs from PR
 #17's waiting-set listeners, which must not call the set back
 synchronously. The admitter needs the synchronous call for its handoff
 (see "Serving cells").
 
-**One capacity, one admitter.** A capacity can't be shared between
-admitters. `onCellsChanged` throws on a second listener, and the error
-says what to do.
+**A capacity is given as a maker.** `createAdmitter` takes a list of
+`MakeCapacity` functions, and not capacities. Each built-in, such as
+`concurrency(5)`, returns a maker. The admitter calls each maker once, and
+is then the only code that has the capacity and its cells. PR #17 gives a
+waiting set to a dispatcher in the same way, as a `MakeWaitingSet`.
 
-- **Why.** One pool of room needs one queue. The rule (section 2) orders
-  requests by rank, and a rank means something only inside one admitter.
-  With two admitters on one capacity, nothing can order their requests
-  against each other. Worse, the admitter that subscribed first would be
-  offered all new room first, and could starve the second. This is
-  problem 8, two queues for one resource, in another form.
-- **What to do.** Use one admitter. What looks like a need for two is
-  usually a need for different treatment by context, which one admitter
-  gives:
+- **No other code can call `hasRoom`, `take`, or `hold`.** These methods
+  have rules: check and take in one step, release each permit once, start
+  or give back each hold once. Only the admitter follows them, and only
+  the admitter can reach them.
+- **One capacity has one admitter**, with no check at run time. The signal
+  is an argument of the maker, so a capacity has no method that takes a
+  listener, and a second admitter has nothing to call.
+- **A maker that is used twice makes two capacities.** `const limit =
+  concurrency(5)`, given to two admitters, gives each admitter its own
+  five slots. A maker whose state must not be made twice throws on its
+  second call: for example `adaptiveConcurrency`, which wraps one limit
+  algorithm.
+- **A built-in may return more than the maker.** Some capacities have
+  operations of their own, such as reading an adaptive limit, or pausing
+  a bucket after a vendor refuses a call. The value that the built-in
+  returns carries those methods next to the maker. They are safe for any
+  code to call.
+
+**Why one capacity has one admitter.** One pool of room needs one queue.
+The rule (section 2) orders requests by rank, and a rank means something
+only inside one admitter. With two admitters on one capacity, nothing
+could order their requests against each other, and the one that the
+capacity signalled first would be offered all new room first. That is
+problem 8, two queues for one resource, in another form.
+
+- **What looks like a need for two admitters** is usually a need for
+  different treatment by context, which one admitter gives:
   - different capacities for different requests: `cellOf` may return
     `undefined`;
   - a different rank, timeout, or refusal delay for different requests:
@@ -416,7 +436,7 @@ Two things are a change:
 - **A request arrives.** For this step it counts as a waiting request. If
   it still waits when the step ends, the wait policy decides whether it
   may stay.
-- **A capacity signals**, through `onCellsChanged`.
+- **A capacity signals**, through `handleCellsChanged`.
 
 A request that leaves (abort, deadline, refusal) is not a change, because
 it gives no room back. When two requests have the same rank, the one that
@@ -458,8 +478,8 @@ keeps:
 - **For each cell that lines wait on:** those lines, ordered by the rank of
   each line's first request.
 
-The admitter subscribes to each of its capacities once, with
-`onCellsChanged`.
+The admitter makes each of its capacities once, and gives each the
+function that it calls to signal.
 
 **A line waits on one cell at a time, and holds nothing while it waits.**
 (With the `holds` option, its first request may hold cells that come
@@ -598,7 +618,7 @@ so a capacity whose cells don't affect each other costs the same as it
 would with one call per cell.
 
 **Handoff is synchronous.** A permit's release updates the capacity, the
-capacity calls its listener, and the admitter serves the cells, all before
+capacity signals, and the admitter serves the cells, all before
 the release returns. No new request can run in between. PR #17's
 `ConcurrencyLimit` already grants inside its release.
 
@@ -1015,6 +1035,8 @@ capacity only supplies its two remote calls.
 
 ### 4. The built-in capacities
 
+Each of these returns a `MakeCapacity`.
+
 **`concurrency(n)`** (scheduling): one cell. `ConcurrencyLimit` becomes
 `createAdmitter({ capacities: [concurrency(n)] })`.
 
@@ -1046,6 +1068,8 @@ One cell per key. Its room comes back with time, so it does the work that
 - **Limit changes:** a higher limit signals once, with every cell.
 - **Recovery probe:** the probe timer lives in the capacity. Raising the
   limit from 0 is a limit change.
+- **Made once.** It wraps one limit algorithm, so its maker throws on a
+  second call.
 
 **`redisBucket({ bucket, keyOf?, appliesTo? })`** (Redis package): built on
 `leased`. One cell per key. The bucket script changes to grant up to `n`
@@ -1129,7 +1153,7 @@ numbers.
 
 What `@zingage/scheduling` needs, beyond what PR #17 has:
 
-1. **`createAdmitter`, `Capacity`, `Cell`, the ranks, and the wait policy
+1. **`createAdmitter`, `MakeCapacity`, `Capacity`, `Cell`, the ranks, and the wait policy
    config**, next to `Admitter` and `CallPermit`, which stay as the seam.
    `ConcurrencyLimit` is rebuilt on them, and its fast path is checked
    against the PR's benchmark. The dispatcher doesn't change.
@@ -1152,10 +1176,10 @@ What `@zingage/scheduling` needs, beyond what PR #17 has:
    handoff depends on it.
 6. **Names.** The admitter's parts follow PR #17's naming rule: a function
    that responds to an event is named `handleX`, and a function that
-   stores a listener is named `onX`. So the capacity's subscription is
-   `onCellsChanged`, and the wait policy option is `waitPolicy`, not
-   `onWait`. `handleX` is for the function that is given to an `onX`. A
-   cell subscribes to nothing, so its method is
+   stores a listener is named `onX`. So the function that a capacity
+   maker gets is `handleCellsChanged`, as a `MakeWaitingSet` gets
+   `handleChanged`, and the wait policy option is `waitPolicy`, not
+   `onWait`. A cell is given no listener, so its method is
    `recordWaitingCountChange`, not `handleX`. For the terms that are not
    reused, see "Terms".
 
@@ -1213,7 +1237,7 @@ same repo.
 | Today | After |
 | --- | --- |
 | `Limiter`, `LimitAllotment` | Kept. `Limiter` is an admitter, and `LimitAllotment` is `CallPermit`. `acquire({ context, signal })` becomes `acquire(context, signal)`. `bypassResolver` is removed: don't call the limiter for such a request. |
-| `AcquireStrategy`, `AllotmentReservation` | Replaced by `Capacity` and `Cell`. There is no adapter: a custom strategy is rewritten as a `Capacity`. |
+| `AcquireStrategy`, `AllotmentReservation` | Replaced by `MakeCapacity`, `Capacity`, and `Cell`. There is no adapter: a custom strategy is rewritten as a capacity maker. The monorepo's `PriorityRedisTokenBucketStrategy` is one. |
 | `SemaphoreStrategy`, `PartitionedStrategy` | `adaptiveConcurrency()`, without and with `partitions`. |
 | `RedisTokenBucketStrategy` (`inner`, `appliesTo`) | `redisBucket()` in the `capacities` list. |
 | `AllotmentUnavailableStrategy` and the built-in ones | The `waitPolicy` config. See the table in "Wait policy". `backlogSize` becomes `maxWaiting.perLine`, so with partitions it is now per partition. `delayMsForContext` becomes `delayedRefusals.delayMs`. A custom strategy has no replacement yet. |
@@ -1234,7 +1258,7 @@ and starvation bugs.
    bucket. Also one case for two splits that cross, under load: how long
    the crossing requests wait, and how many time out. Record today's
    numbers.
-2. **The core** in `@zingage/scheduling`: `Capacity`, `Cell`,
+2. **The core** in `@zingage/scheduling`: `MakeCapacity`, `Capacity`, `Cell`,
    `createAdmitter`, `concurrency`, `fifo`, the `waitPolicy` config's
    `maxWaiting` and `timeoutMs`, and the narrower `tryAcquire` rule.
    Rebuild `ConcurrencyLimit`. Test the admitter against a model, as PR
@@ -1320,6 +1344,9 @@ Earlier drafts had these parts. All were dropped:
 - **`appliesTo` on `createAdmitter` and on every capacity.** `cellOf`
   returning `undefined` does the same. Only `redisBucket` keeps the
   option, which `RedisTokenBucketStrategy` has today.
+- **`Capacity.onCellsChanged(listener)`**, which threw on a second
+  listener. A capacity is now made by its admitter, and gets its signal
+  function as the maker's argument.
 - **A single `tryTake`.** See "Why not one `tryTake`" in section 1.
 - **A set of eligible lines across all cells.** A line now waits on one
   cell.
