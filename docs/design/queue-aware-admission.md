@@ -136,6 +136,7 @@ In combining the scheduling prototype with today's `Limiter`:
 | line | The requests in one admitter that have the same cells. | "lane" in earlier drafts, which PR #17 uses for waiting sets |
 | rank | A request's number in the order. Smallest first. | priority and enqueue direction |
 | refusal | A final "no" for a request. From PR #17. | "allotment unavailable" |
+| waiting count | For one cell: the number of calls for which some user of the cell is about to `take`, or would if the cell were not blocked. | `waitingCount()`, and `want(count)` in earlier drafts |
 
 A cell that has no room is *blocked*. That is "not now", never a refusal.
 This design does not use "eligible", which PR #17 uses for items.
@@ -148,7 +149,7 @@ This design does not use "eligible", which PR #17 uses for items.
 dispatcher, or a direct caller          admitter
   asks for a permit ───────────►  lines of requests, by rank
   gets a permit ◄──────────────   wait policy
-  releases the permit ─────────►        │ blockedUntil / take / handleChanged
+  releases the permit ─────────►        │ blockedUntil / take / onCellsChanged
                                         ▼
                          capacities: [adaptiveConcurrency(...),
                                       redisBucket(fleet),
@@ -165,6 +166,16 @@ type Capacity<Context> = {
    * object comes back for every context of the cell.
    */
   cellOf(context: Context): Cell<Context> | undefined;
+
+  /**
+   * Stores a listener, and returns a function that removes it. The
+   * capacity calls the listener once per event, with every cell whose
+   * answer may have become earlier: after a release, a limit increase, or
+   * new tokens, and when an `Infinity` becomes a time.
+   */
+  onCellsChanged(
+    listener: (cells: readonly Cell<Context>[]) => void,
+  ): () => void;
 };
 
 type Cell<Context> = {
@@ -172,7 +183,7 @@ type Cell<Context> = {
    * May one more call start now? Synchronous, and changes nothing.
    * - `0`: yes. The cell has room.
    * - a clock time: no. Ask again at that time.
-   * - `Infinity`: no. Wait for `handleChanged`.
+   * - `Infinity`: no. Wait for the capacity's signal.
    */
   blockedUntil(now: number): number;
 
@@ -184,28 +195,10 @@ type Cell<Context> = {
   take(context: Context, now: number): CallPermit;
 
   /**
-   * An admitter calls `addWaiters` when its first request starts to wait on
-   * the cell, and `removeWaiters` when its last one stops.
+   * Optional. Tells the cell that its waiting count went up or down by
+   * `delta`. See "The waiting count" below.
    */
-  addWaiters(waiters: CellWaiters): void;
-  removeWaiters(waiters: CellWaiters): void;
-};
-
-/** One admitter's requests that wait on one cell. */
-type CellWaiters = {
-  /**
-   * The cell calls it each time its answer may have become earlier: after
-   * a release, a limit increase, or new tokens, and when an `Infinity`
-   * becomes a time. It carries no data.
-   */
-  handleChanged(): void;
-
-  /**
-   * How many of the admitter's requests wait on the cell now. The cell may
-   * call it at any time. A remote cell reads it to decide how many tokens
-   * to fetch. A local cell never calls it.
-   */
-  waitingCount(): number;
+  recordWaitingCountChange?(delta: number): void;
 };
 ```
 
@@ -240,13 +233,13 @@ It asks the cell. So the state lives in one place.
 the admitter asks again, and the cell may give `0`, a later time, or
 `Infinity`.
 
-**Why keep times, when `handleChanged` could do it all.** A cell could
-always set its own timer and call `handleChanged`. Times stay because:
+**Why keep times, when a signal could do it all.** A capacity could
+always set its own timer and signal. Times stay because:
 
 - a time is information: the wait policy can refuse at once when the time
   is after the request's deadline, and a refusal can carry a `retryAfter`;
 - the admitter has one timer per blocked cell, on one injectable clock;
-- a local token bucket needs no timer and no waiters: its answer is a
+- a local token bucket needs no timer and never signals: its answer is a
   function of `now`.
 
 **Check, then take.** The admitter asks every cell that a request needs,
@@ -262,7 +255,7 @@ cell B, the admitter must give A's room back. That brings back the undo
 that this design removes, with its costs:
 
 - A's permit is made and thrown away.
-- A's give-back signals `handleChanged`, so the admitter serves A again for
+- A's give-back signals a change, so the admitter serves A again for
   nothing.
 - A's metrics see a call that never ran. `PartitionedStrategy` has
   reservations today for this reason.
@@ -280,21 +273,61 @@ time, so a release never runs a resolver again (problem 5). Only `take`
 makes a permit, so nothing can release room that was never taken. Both
 `onAllotmentReleased` methods go away (problem 6).
 
-**`CellWaiters` does two jobs.** The capacity knows which cells have
-waiters, so it calls `handleChanged` only for those. And `waitingCount`
-tells a remote cell how many tokens to fetch.
+**Two signals, in opposite directions.** They are separate, and neither
+needs the other:
 
-The cell reads the count when it needs it. The admitter does not push each
-change of the count. PR #17 made the same change between its waiting set
-and its dispatcher (`takeChanges`), because pushing each change cost work
-on every submit.
+- **Room, from the capacity to its users:** `onCellsChanged`.
+- **Waiting count, from a user to a cell:** `recordWaitingCountChange`.
 
-**When a cell may call `handleChanged`.** The admitter may call
-`blockedUntil` and `take` on the cell before `handleChanged` returns. So
-the cell calls it last, after its own state is up to date. This differs
-from PR #17's waiting-set listeners, which must not call the set back
+**The room signal names every cell, in one call.** One event can give room
+to several cells. For example, a release in a partitioned limit can open
+global slack that several partitions may burst into. The capacity names
+all of them in one call, so that the admitter can give the room out in
+rank order across them. If the capacity made one call per cell, the first
+cell named would take the room, whatever the ranks.
+
+- A capacity whose cells don't affect each other, such as a bucket per
+  tenant, names one cell per call.
+- The capacity doesn't know which cells have requests waiting, and doesn't
+  need to. It names every cell that may have room, and the admitter skips
+  the cells that no line waits on.
+- A capacity that never signals, such as a local token bucket, stores no
+  listener.
+
+**When a capacity may signal.** The admitter may call `blockedUntil` and
+`take` on the cells before the listener returns. So the capacity calls its
+listeners last, after its own state is up to date. This differs from PR
+#17's waiting-set listeners, which must not call the set back
 synchronously. The admitter needs the synchronous call for its handoff
-(see "Serving a cell").
+(see "Serving cells").
+
+**The waiting count.** A cell's waiting count is the number of calls for
+which some user of the cell is about to `take`, or would `take` if the
+cell were not blocked. The definition doesn't mention admitters, so
+anything that uses a cell can report to it.
+
+- **Who reports.** An admitter adds one for each of its requests that
+  waits on the cell, and takes one away when that request is granted,
+  leaves, or moves to wait on another cell. A request that the fast path
+  grants is never counted. A serve that grants many requests may report
+  one `delta` for all of them.
+- **Who listens.** Only a cell that has a use for the count has the
+  method. A remote cell starts to fetch tokens when its count leaves
+  zero, and fetches that many. A capacity that drops idle cells keeps a
+  cell while its count is above zero. A plain or partitioned limit has no
+  method, and pays nothing.
+- **Why a `delta`.** Two admitters that share a cell just add up. The cell
+  keeps no list of who reported.
+- **Why a push.** PR #17 moved from a push to a pull between its waiting
+  set and its dispatcher, because the push cost work on every submit.
+  Here the push happens only when a request waits, and only on a cell
+  that has the method. The fast path never makes it. A pull would need
+  the cell to hold a callback into each admitter, which ties the two
+  signals together.
+- **What it leaves out.** A request counts only on the cell that blocks
+  it. A request that needs a limit and a bucket, and waits on the limit,
+  is not in the bucket's count: it would not `take` from the bucket even
+  if the bucket had room.
 
 ### 2. The admitter
 
@@ -336,7 +369,7 @@ Three things are a change:
 - **A request arrives.** For this step it counts as a waiting request. If
   it still waits when the step ends, the wait policy decides whether it
   may stay.
-- **A cell signals**, with `handleChanged`.
+- **A capacity signals**, through `onCellsChanged`.
 - **A time that a cell gave arrives.** The admitter learns this from its
   timer, so the rule runs when the timer fires.
 
@@ -362,10 +395,6 @@ which is problem 3, so the admitter doesn't work this way. But it is a
 dozen lines, it is the rule as written, and the tests use it as the oracle
 (see the plan).
 
-**Where this draft does not yet follow the rule.** When one event gives
-room to several cells at once, the algorithm below serves them one after
-another, not together in rank order. See open question 8.
-
 #### Following the rule without a scan: lines
 
 Requests with the same cells form a *line*, in rank order. The admitter
@@ -376,9 +405,9 @@ keeps:
 - **For each cell that lines wait on:** those lines, ordered by the rank of
   each line's first request, and at most one timer.
 
-While lines wait on a cell, the admitter is one of the cell's waiters
-(`addWaiters`). Its `waitingCount` gives the number of requests in those
-lines.
+The admitter subscribes to each of its capacities once, with
+`onCellsChanged`. The requests in the lines that wait on a cell are what
+the admitter reports to that cell's waiting count.
 
 **A line waits on one cell at a time, and holds nothing while it waits.**
 This is an index, and not part of the rule. A line with a blocked cell
@@ -392,8 +421,8 @@ For the index to give the rule's answer, the admitter keeps this true at
 all times:
 
 > Every line waits on exactly one of its cells. That cell was blocked when
-> the admitter last asked it, and the admitter will serve it at its next
-> `handleChanged` or at its timer.
+> the admitter last asked it, and the admitter will serve it at the next
+> signal that names it, or at its timer.
 
 So no line can miss room. Its other cells may fill and empty while it
 waits, and the admitter ignores that: it asks them again when the cell that
@@ -406,7 +435,7 @@ What the index saves, compared with the scan:
   buckets on every release of the limit. With the index, none of those
   lines waits on the limit's cell, so a release looks only at lines that
   may start.
-- **A true `waitingCount`.** A cell hears only of the requests that it
+- **A true waiting count.** A cell hears only of the requests that it
   blocks. So a remote bucket fetches tokens for those, and not for
   requests that wait on another cell.
 - **A cheap fast path.** "Does a line wait on this cell?" is one lookup.
@@ -452,55 +481,76 @@ answers `0`, and the new request must join behind them. It also keeps the
 prototype's too-broad rule narrow (problem 9): a line that waits on
 partition `a` does not stop a new request for partition `b`.
 
-Step 3's second case is that same case, and it is rare. It happens when a bucket's tokens came back
-before its timer fired. The new request still joins behind the requests
+Step 3's second case is that same case, and it is rare. The new request still joins behind the requests
 that wait, and the serve in step 4 then grants them in rank order.
 
-#### Serving a cell
+#### Serving cells
 
-To serve a cell is to give its room to the lines that wait on it. The
-admitter serves a cell when the cell calls `handleChanged`, when the cell's
-timer fires, and when a request joins a line that waits on it.
+To serve cells is to give their room to the lines that wait on them, in
+rank order. The admitter serves:
 
-1. **Ask the cell:** `blockedUntil(now)`.
-   - Not `0`: if the answer is a time, set the cell's timer. Stop.
-2. **Pick a line.** Among the lines that wait on this cell, take the line
-   whose first request has the smallest rank. If no line waits, stop.
+- every cell that a signal names, together;
+- one cell, when its timer fires;
+- one cell, when a request joins a line that waits on it.
+
+The steps:
+
+1. **Pick a line.** Among the lines that wait on the cells being served,
+   take the line whose first request has the smallest rank. If no line
+   waits, stop.
+2. **Ask the cell that the line waits on:** `blockedUntil(now)`.
+   - Not `0`: if the answer is a time, set the cell's timer. This cell is
+     no longer being served. Go to 1.
 3. **Ask the line's other cells**, in list order.
-   - **One of them is blocked.** The line stops waiting on this cell and
+   - **One of them is blocked.** The line stops waiting on its cell and
      waits on that one. Nothing is taken. If that cell answered a time,
-     set its timer. Go to 2.
+     set its timer. Go to 1.
    - **None is blocked.** `take` each of the line's cells, and grant the
      permit to the line's first request. If the line has more requests, it
-     keeps waiting on this cell, at the place of its new first request. Go
+     keeps waiting on its cell, at the place of its new first request. Go
      to 1.
 
 Why each step is as it is:
 
-- **Step 1 asks first**, because a `handleChanged` only says that the answer
-  may have changed. After each grant the admitter asks again, because the
-  `take` used room.
-- **Step 2 picks by first request**, because inside a line the first
-  request has the smallest rank. So the pick is the smallest rank among
-  all requests that wait on the cell.
+- **Step 1 picks across all the cells being served**, because one event
+  may have given room to several of them, and the rule says the smallest
+  rank goes first. Inside a line the first request has the smallest rank,
+  so the pick is the smallest rank among all requests that wait on those
+  cells. With a small heap of the cells, keyed by the rank of each cell's
+  first line, the pick costs O(log k) for k cells.
+- **Step 2 asks before every grant**, because a signal only says that the
+  answer may have changed, and because an earlier `take` in this serve may
+  have used the room. That `take` may have been on another cell: when two
+  partitions burst into the same slack, the first grant leaves the second
+  partition blocked.
 - **Step 3 moves a line that can't start**, so that the next line can use
   the room. This is what prevents head-of-line blocking. The moved line
   takes nothing with it, so there is nothing to undo, and no deadlock.
-- **The loop ends.** Each pass grants a permit or moves a line off the
-  cell. A moved line can't come back during the same serve, because a serve
-  only takes room, and a `take` never makes a cell's answer earlier.
+- **The loop ends.** Each pass grants a permit, moves a line to a blocked
+  cell, or stops serving a cell. A blocked cell can't get room back during
+  the serve, because a serve only takes room, and a `take` never makes a
+  cell's answer earlier.
 
 With one cell, this is a plain queue: grant in rank order until the cell is
-blocked again.
+blocked again. The cost of a serve grows with the number of cells named,
+so a capacity whose cells don't affect each other costs the same as it
+would with one call per cell.
 
 **Handoff is synchronous.** A permit's release updates the capacity, the
-capacity calls `handleChanged`, and the admitter serves the cell, all before
+capacity calls its listeners, and the admitter serves the cells, all before
 the release returns. No new request can run in between. PR #17's
 `ConcurrencyLimit` already grants inside its release.
 
+**A permit for several cells is released as one event.** The admitter made
+that permit, so its release goes through the admitter. The admitter
+releases every part, collects the cells that the capacities name, and
+serves them together once. Otherwise a line that needs two of those cells
+would be served after the first release, find the second cell still
+blocked, and might be passed.
+
 **Re-entrancy.** A grant resolves a promise, so the caller's code runs
-later. A `handleChanged` that arrives while the admitter serves only marks
-the cell to be served again.
+later. A signal that arrives while the admitter serves only adds its cells
+to the ones being served.
 
 #### A worked example
 
@@ -509,11 +559,11 @@ Line Y's requests draw from A only. A is free, and B is full.
 
 | Event | What the admitter does | After |
 | --- | --- | --- |
-| Request 1 arrives for X. | Fast path fails: B is blocked. Request 1 joins X. X waits on B, its first blocked cell. Serving B stops at step 1. | X waits on B. A is still free, and X holds none of it. |
+| Request 1 arrives for X. | Fast path fails: B is blocked. Request 1 joins X. X waits on B, its first blocked cell. Serving B stops at step 2. | X waits on B. A is still free, and X holds none of it. |
 | Request 2 arrives for Y, with a larger rank than request 1. | Fast path: no line waits on A, and A answers `0`. `take` A, and grant. | Request 2 runs. A is full. Request 2 passed request 1. |
-| B's call ends. B calls `handleChanged`. | Serve B. Step 1: `0`. Step 2: X. Step 3: A is blocked, so X moves to A. Step 2: no line. Stop. | X waits on A. B is free, and X holds none of it. |
-| Request 3 arrives for Y, with the largest rank. | Fast path fails: A is blocked, and X waits on it. Request 3 joins Y, and Y waits on A. Serving A stops at step 1. | X and Y wait on A. |
-| Request 2's call ends. A calls `handleChanged`. | Serve A. Step 1: `0`. Step 2: X, because request 1 has a smaller rank than request 3. Step 3: B answers `0`, so `take` A and B, and grant request 1. Step 1: A is blocked. Stop. | Request 1 runs. Y waits on A. |
+| B's call ends. Its capacity signals B. | Serve B. Step 1: X. Step 2: `0`. Step 3: A is blocked, so X moves to A. Step 1: no line. Stop. | X waits on A. B is free, and X holds none of it. |
+| Request 3 arrives for Y, with the largest rank. | Fast path fails: A is blocked, and X waits on it. Request 3 joins Y, and Y waits on A. Serving A stops at step 2. | X and Y wait on A. |
+| Request 2's call ends. Its capacity signals A. | Serve A. Step 1: X, because request 1 has a smaller rank than request 3. Step 2: `0`. Step 3: B answers `0`, so `take` A and B, and grant request 1. Step 1: Y. Step 2: A is blocked. Stop. | Request 1 runs. Y waits on A. |
 
 If B had filled again before the last row, step 3 would move X back to B,
 and the next pass would grant request 3. So request 1 can be passed more
@@ -601,13 +651,15 @@ A remote resource can't answer synchronously, so its capacity keeps tokens
 locally:
 
 - `blockedUntil` gives `0` when the cell has a local token.
-- With no token, the cell fetches tokens in the background, and answers
-  `Infinity`. It fetches as many as `waitingCount` says, in one round trip.
-- When tokens arrive, it calls `handleChanged`. The admitter gives each token to
+- With no token, the cell answers `Infinity`. `blockedUntil` starts
+  nothing. The cell starts a fetch, in the background, when its waiting
+  count leaves zero (`recordWaitingCountChange`). It fetches as many
+  tokens as the count says, in one round trip.
+- When tokens arrive, the capacity signals. The admitter gives each token to
   the request that ranks first at that time. No request holds a local slot
   during the round trip (problem 7).
-- When the remote says "none until T", the cell answers T, and calls
-  `handleChanged` if it had answered `Infinity`.
+- When the remote says "none until T", the cell answers T, and the
+  capacity signals if the cell had answered `Infinity`.
 - When the remote doesn't answer, the cell's own fetch timeout ends the
   fetch. The Redis bucket then fails open, as today: the cell answers `0`
   for a short time, then tries the remote again.
@@ -616,7 +668,7 @@ locally:
 A wait on a remote cell never fails a request. Only the wait policy's
 deadline and the caller's signal end a wait.
 
-By default a cell fetches only what its waiters want, so the behavior across
+By default a cell fetches only what its waiting count says, so the behavior across
 processes matches today's: one token per call, taken from Redis before the
 call starts. An option can fetch ahead, so that a busy cell admits without
 a round trip. That leaves tokens in idle processes for a while, so it is
@@ -632,7 +684,7 @@ capacity only supplies its two remote calls.
 
 **`tokenBucket({ size, refillPerSecond, keyOf? })`** (scheduling): local.
 One cell per key. Its answer is `0` or the time of the next token. It never
-calls `handleChanged`.
+signals.
 
 **`adaptiveConcurrency({ limit, partitions?, operationNameFor?, ... })`**
 (`adaptive-concurrency`):
@@ -643,12 +695,11 @@ calls `handleChanged`.
 - **`take`:** counts the call, and returns a permit with the start time,
   the in-flight count at the start, the operation name, and the partition.
 - **Release:** lowers in-flight, and gives the limit its sample: RTT, the
-  drop flag, and the weight. Stall detection works as today. Then it calls
-  `handleChanged` for each cell with waiters that may now have room: the permit's own
+  drop flag, and the weight. Stall detection works as today. Then it
+  signals once, with each cell that may now have room: the permit's own
   partition, and, when global in-flight falls below the limit, every
   partition that may burst.
-- **Limit changes:** a higher limit calls `handleChanged` for the cells
-  with waiters.
+- **Limit changes:** a higher limit signals once, with every cell.
 - **Recovery probe:** the probe timer lives in the capacity. Raising the
   limit from 0 is a limit change.
 
@@ -661,8 +712,8 @@ first use and dropped when idle. It puts, for example, one adaptive limit
 per tenant inside one admitter. Then tenants share one queue, and a rank
 such as `weightedFair` can order them.
 
-**Sharing a capacity between admitters** is allowed: each admitter is a
-waiter of the cells it waits on. The admitters don't share a queue, so nothing orders
+**Sharing a capacity between admitters** is allowed: each admitter
+subscribes to the capacity, and their waiting counts add up. The admitters don't share a queue, so nothing orders
 their requests against each other. Prefer one admitter with `keyed` when
 that order matters.
 
@@ -738,8 +789,10 @@ What `@zingage/scheduling` needs, beyond what PR #17 has:
 6. **Terms and names.** The admitter's parts don't reuse "lane" or
    "eligible". They follow PR #17's naming rule: a function that responds
    to an event is named `handleX`, and a function that stores a listener
-   is named `onX`. So the cell's signal is `handleChanged`, and the wait
-   policy option is `waitPolicy`, not `onWait`.
+   is named `onX`. So the capacity's subscription is `onCellsChanged`, and
+   the wait policy option is `waitPolicy`, not `onWait`. `handleX` is for
+   the function that is given to an `onX`. A cell subscribes to nothing,
+   so its method is `recordWaitingCountChange`, not `handleX`.
 
 The item, waiting-set, and sharing parts need no change.
 
@@ -777,11 +830,14 @@ same repo.
 - **A cell method that throws.** The admitter refuses that request with the
   error, and keeps serving, so one fault doesn't stall a line.
 - **A request that leaves a line** (abort, deadline): removed in constant
-  time. The cell sees the lower `waitingCount` the next time it reads it.
+  time. The admitter takes one from the waiting count of the cell that
+  the request waited on.
 - **A context whose cells change.** `cellOf` runs once, when the request
   joins. A permit keeps its own state, so its release is unaffected.
 - **Many cells.** A line and its place on a cell are dropped when empty. A
-  capacity drops a cell's state when the cell is idle and has no waiters.
+  capacity drops a cell's state when the cell is idle and its waiting
+  count is zero. So a capacity that drops cells must have
+  `recordWaitingCountChange`.
 - **A leased token with no taker.** It stays for the next request of the
   cell, and is given back after an idle time.
 
@@ -856,8 +912,10 @@ Tests to bring forward:
 - new: a release goes to the partition that admitted the call even when
   the resolver's answer changes; a bucket waiter is tried at its time and
   not on unrelated releases; a request waits through a slow or failed
-  fetch and is never refused by it; a cell with waiters calls `handleChanged` after
-  every change that may make its answer earlier.
+  fetch and is never refused by it; a capacity names, in one call, every cell whose
+  answer may have become earlier; partitions that burst into the same
+  slack are served in rank order; a line that needs two cells of one
+  permit is served once, after both are released.
 
 ## Design history
 
@@ -872,12 +930,15 @@ Earlier drafts had these parts. This draft drops them:
 - **`all()` and `when()`.** The list of capacities, and a `cellOf` that may
   return `undefined`, do the same.
 - **Cell states in the admitter**, and a "denied since my last report" flag
-  in each capacity. The cell now answers for itself, and `addWaiters` says
-  who waits.
-- **`watch(changed)` and `want(count)`.** The admitter pushed the number of
-  waiting requests to the cell on every change. The cell now reads
-  `waitingCount` when it needs it, as PR #17's dispatcher reads its waiting
-  set.
+  in each capacity. The cell now answers for itself.
+- **`watch(changed)` and `want(count)`.** The admitter pushed the total
+  number of waiting requests to the cell on every change.
+- **`addWaiters`, `removeWaiters`, and a `CellWaiters` object.** An
+  admitter registered on each cell, and the cell called back into it, both
+  to signal room and to read the waiting count. That tied two separate
+  signals to one object, and a signal for one cell at a time broke rank
+  order between cells that share room. Now the capacity has
+  `onCellsChanged`, and the cell has `recordWaitingCountChange`.
 - **A single `tryTake`.** See "Why not one `tryTake`" in section 1.
 - **A set of eligible lines across all cells.** A line now waits on one
   cell.
@@ -890,9 +951,10 @@ Earlier drafts had these parts. This draft drops them:
 ## Open questions
 
 1. **Leases.** How long an unused token stays before it is given back. How
-   long the bucket fails open, and how it tries again. Whether `waitingCount`
-   should count only the requests that wait on the cell now, as written,
-   or also requests in lines that will need the cell next.
+   long the bucket fails open, and how it tries again. The waiting count leaves out requests
+   that wait on another cell first, so such a request waits one more round
+   trip when it reaches the bucket. Is a fetch-ahead option enough for
+   that?
 2. **The Redis script.** Granting up to `n` tokens changes the script that
    running processes share. Is a rolling deploy with both scripts safe? Not
    checked yet.
@@ -911,17 +973,3 @@ Earlier drafts had these parts. This draft drops them:
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
    `CallPermit.bound?(itemCount)`. Wait for a consumer?
-8. **Several cells that get room in one event.** The rule says: smallest
-   rank first, among all requests that can start. The algorithm serves one
-   cell at a time, so it breaks the rule in two cases:
-   - A partitioned limit's release frees global slack that several
-     partitions may burst into. The capacity signals each partition's cell
-     in turn, and the first one signalled takes the room, whatever the
-     ranks. So `priority()` does not yet order partitions against each
-     other.
-   - A permit that covers several cells releases them one after another. A
-     line that needs two of them is served after the first release, finds
-     the second cell still blocked, and may be passed.
-
-   Likely fix: a signal names every cell that the event changed, and the
-   admitter serves those cells together, in rank order. Not designed yet.
