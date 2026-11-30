@@ -1057,8 +1057,9 @@ Each of these returns a `MakeCapacity`.
 
 **`concurrency(n)`** (scheduling): one cell. It returns its
 `runningCount` next to its maker. `ConcurrencyLimit` is built on
-`createAdmitter({ capacities: [concurrency(n)] })`, and keeps its public
-shape (see "Changes to the scheduling abstractions").
+`createAdmitter` with `concurrency(n)` as its one capacity, and a wait
+policy with no limit and no timeout. It keeps its public shape (see
+"Changes to the scheduling abstractions").
 
 **`tokenBucket({ size, refillPerSecond, keyOf? })`** (scheduling): local.
 One cell per key. Its room comes back with time, so it does the work that
