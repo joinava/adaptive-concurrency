@@ -135,7 +135,7 @@ In combining the scheduling prototype with today's `Limiter`:
 | rank | A request's number in the order. Smallest first. | priority and enqueue direction |
 | refusal | A final "no" for a request. From PR #17. | "allotment unavailable" |
 | hold | A waiting request holds a cell when the admitter has taken the cell for it, and its call has not started. See "Holds". | |
-| waiting count | For one cell: the number of calls for which some user of the cell is about to `take`, or would if the cell were not blocked. | `waitingCount()` |
+| waiting count | For one cell: the number of calls for which some user of the cell is about to call `takeRoom`, or would if the cell were not blocked. | `waitingCount()` |
 
 A cell that has no room is *blocked*. That is "not now", never a refusal.
 This design does not use "lane" or "eligible", which PR #17 uses for
@@ -193,7 +193,7 @@ type Cell<Context> = {
   /**
    * Counts one more call against the cell, and returns the permit that
    * gives the room back. The caller must have got `true` from `hasRoom`
-   * in the same synchronous step. Otherwise `take` throws a contract error.
+   * in the same synchronous step. Otherwise `takeRoom` throws a contract error.
    *
    * The caller must release the returned permit exactly once. The cell
    * may rely on that, and need not guard against a second release.
@@ -201,7 +201,7 @@ type Cell<Context> = {
    * The call starts at `now`. A cell may measure the call's latency from
    * it.
    */
-  take(context: Context, now: number): CallPermit;
+  takeRoom(context: Context, now: number): CallPermit;
 
   /**
    * Optional. Takes room for a call that has not started, so that the
@@ -209,15 +209,15 @@ type Cell<Context> = {
    * `true` from `hasRoom` in the same synchronous step. The caller then
    * calls exactly one of the two functions, once:
    * - `start(now)`: the call starts now. It returns the call's permit,
-   *   as `take` would.
-   * - `giveBack()`: the call never started. The room is free again, and
+   *   as `takeRoom` would.
+   * - `release()`: the call never started. The room is free again, and
    *   the cell records no call.
    *
    * A cell without this method can't be held. See "Holds".
    */
-  hold?(context: Context): {
+  reserveRoom?(context: Context): {
     start(now: number): CallPermit;
-    giveBack(): void;
+    release(): void;
   };
 
   /**
@@ -239,9 +239,9 @@ cell holds no requests.
 - A per-tenant bucket has one cell per bucket key.
 
 **A cell's answer does not depend on which request asks.** It depends only
-on the cell's own state, and that state changes with each `take` and each
+on the cell's own state, and that state changes with each `takeRoom` and each
 release. For example, a cell that allows 9 calls answers `true` to nine
-requests in a row, with a `take` after each, and `false` to the tenth,
+requests in a row, with a `takeRoom` after each, and `false` to the tenth,
 whichever request that is. If a capacity's answer depends on something
 else, for example a priority that may use reserved room, that thing is
 part of its cell.
@@ -275,7 +275,7 @@ of that served one capacity, the local token bucket. A capacity that knows
 when its room comes back can set its own timer and signal.
 
 **Check, then take.** The admitter asks every cell that a request needs,
-and calls `take` on each only when all of them have room. It does both in
+and calls `takeRoom` on each only when all of them have room. It does both in
 one synchronous step, so no other code runs in between and no answer can
 change. So there is no reservation to commit or cancel, and nothing to
 undo. The one exception is a hold, which the `holds` option adds (see
@@ -293,7 +293,7 @@ The admitter also needs the answer with no take, to choose the cell that
 a line waits on. So
 `hasRoom` would stay, and `tryTake` would be a second way to ask.
 
-**`take` returns a permit**, the same type that the admitter grants. Only
+**`takeRoom` returns a permit**, the same type that the admitter grants. Only
 the admitter holds it. See "Permits and release".
 
 #### The two signals
@@ -318,7 +318,7 @@ cell named would take the room, whatever the ranks.
   the cells that no line waits on.
 
 **When a capacity may signal.** The admitter may call `hasRoom` and
-`take` on the cells before `handleCellsChanged` returns. So the capacity
+`takeRoom` on the cells before `handleCellsChanged` returns. So the capacity
 calls it last, after its own state is up to date. This differs from PR
 #17's waiting-set listeners, which must not call the set back
 synchronously. The admitter needs the synchronous call for its handoff
@@ -330,7 +330,7 @@ synchronously. The admitter needs the synchronous call for its handoff
 is then the only code that has the capacity and its cells. PR #17 gives a
 waiting set to a dispatcher in the same way, as a `MakeWaitingSet`.
 
-- **No other code can call `hasRoom`, `take`, or `hold`.** These methods
+- **No other code can call `hasRoom`, `takeRoom`, or `reserveRoom`.** These methods
   have rules: check and take in one step, release each permit once, start
   or give back each hold once. Only the admitter follows them, and only
   the admitter can reach them.
@@ -371,7 +371,7 @@ problem 8, two queues for one resource, in another form.
   this, and this design does not include it.
 
 **The waiting count.** A cell's waiting count is the number of calls for
-which some user of the cell is about to `take`, or would `take` if the
+which some user of the cell is about to call `takeRoom`, or would call it if the
 cell were not blocked. The definition doesn't mention admitters, so
 anything that uses a cell can report to it.
 
@@ -381,7 +381,7 @@ anything that uses a cell can report to it.
   grants is never counted.
 - **What it leaves out.** A request counts only on the cell that blocks
   it. A request that needs a limit and a bucket, and waits on the limit,
-  is not in the bucket's count: it would not `take` from the bucket even
+  is not in the bucket's count: it would not take room from the bucket even
   if the bucket had room.
 - **Why a `delta`.** A serve that grants or moves many requests reports
   once, and the cell keeps one number.
@@ -412,7 +412,7 @@ const admitter = createAdmitter<Ctx>({
 `acquire(context, signal)`.
 
 **Composition is the list.** A call starts when every capacity's cell for
-the context has room. The admitter then calls `take` on each, and
+the context has room. The admitter then calls `takeRoom` on each, and
 grants its own permit (see "Permits and release"). No capacity wraps
 another.
 
@@ -527,8 +527,8 @@ What the index saves, compared with the scan:
 
 The admitter looks up the request's cells with `cellOf`. Then:
 
-1. **Fast path.** If every one of the request's cells has room: `take`
-   each cell and grant the permit. The request never joins a line.
+1. **Fast path.** If every one of the request's cells has room: call `takeRoom`
+   on each cell and grant the permit. The request never joins a line.
    `tryAcquire` does only this step, and returns `undefined` if it fails.
 2. **Otherwise a cell is blocked.** The wait policy is checked, and may
    refuse the request. If not, the request joins its line, at its place
@@ -585,7 +585,7 @@ The steps of a serve:
 3. **Ask the line's other cells**, in list order.
    - **One of them is blocked.** The line stops waiting on its cell and
      waits on that one. Nothing is taken. Go to 1.
-   - **None is blocked.** `take` each of the line's cells, and grant the
+   - **None is blocked.** Call `takeRoom` on each of the line's cells, and grant the
      permit to the line's first request. If the line has more requests, it
      keeps waiting on its cell, at the place of its new first request. Go
      to 1.
@@ -599,8 +599,8 @@ Why each step is as it is:
   cells. With a small heap of the cells, keyed by the rank of each cell's
   first line, the pick costs O(log k) for k cells.
 - **Step 2 asks before every grant**, because a signal only says that the
-  cell may have got room, and because an earlier `take` in this serve may
-  have used the room. That `take` may have been on another cell: when two
+  cell may have got room, and because an earlier `takeRoom` in this serve may
+  have used the room. That `takeRoom` may have been on another cell: when two
   partitions burst into the same slack, the first grant leaves the second
   partition blocked.
 - **Step 3 moves a line that can't start**, so that the next line can use
@@ -609,7 +609,7 @@ Why each step is as it is:
   (For a line whose first request holds cells, see "Holds".)
 - **The loop ends.** Each pass grants a permit, moves a line to a blocked
   cell, or stops serving a cell. A blocked cell can't get room back during
-  the serve, because a serve only takes room, and a `take` never gives a
+  the serve, because a serve only takes room, and a `takeRoom` never gives a
   cell room.
 
 With one cell, this is a plain queue: grant in rank order until the cell is
@@ -629,9 +629,9 @@ inside the serve.
 
 There are two permits for each call, of the same type:
 
-- **A cell's permit** comes from `take`. It keeps what its release needs,
+- **A cell's permit** comes from `takeRoom`. It keeps what its release needs,
   for example its partition and start time, so a release never runs a
-  resolver again (problem 5). Only `take` makes a permit, so nothing can
+  resolver again (problem 5). Only `takeRoom` makes a permit, so nothing can
   release room that was never taken. Both `onAllotmentReleased` methods
   go away (problem 6).
 - **The admitter's permit** is the one the caller gets. The admitter
@@ -639,7 +639,7 @@ There are two permits for each call, of the same type:
   the cell permits.
 
 **A permit means that the call has started.** A cell counts the call, and
-may measure its latency, from the `take`. So whoever gets a permit starts
+may measure its latency, from the `takeRoom`. So whoever gets a permit starts
 the call at once. If it will start nothing after all, it releases the
 permit at once with `releaseAndIgnore`. Room for a call that has not
 started is a hold, and only the admitter makes one (see "Holds").
@@ -674,10 +674,10 @@ admitter has no `holds` option.
 | Event | What the admitter does | After |
 | --- | --- | --- |
 | Request 1 arrives for X. | B is blocked. Request 1 joins X. X waits on B, its first blocked cell. | X waits on B. A is still free, and X holds none of it. |
-| Request 2 arrives for Y, with a larger rank than request 1. | Fast path: A has room. `take` A, and grant. | Request 2 runs. A is full. Request 2 passed request 1. |
+| Request 2 arrives for Y, with a larger rank than request 1. | Fast path: A has room. Call `takeRoom` on A, and grant. | Request 2 runs. A is full. Request 2 passed request 1. |
 | B's call ends. Its capacity signals B. | Serve B. Step 1: X. Step 2: B has room. Step 3: A is blocked, so X moves to A. Step 1: no line. Stop. | X waits on A. B is free, and X holds none of it. |
 | Request 3 arrives for Y, with the largest rank. | A is blocked. Request 3 joins Y, and Y waits on A. | X and Y wait on A. |
-| Request 2's call ends. Its capacity signals A. | Serve A. Step 1: X, because request 1 has a smaller rank than request 3. Step 2: A has room. Step 3: B has room, so `take` A and B, and grant request 1. Step 1: Y. Step 2: A is blocked. Stop. | Request 1 runs. Y waits on A. |
+| Request 2's call ends. Its capacity signals A. | Serve A. Step 1: X, because request 1 has a smaller rank than request 3. Step 2: A has room. Step 3: B has room, so call `takeRoom` on A and B, and grant request 1. Step 1: Y. Step 2: A is blocked. Stop. | Request 1 runs. Y waits on A. |
 
 If B had filled again before the last row, step 3 would move X back to B,
 and the next pass would grant request 3. So request 1 can be passed more
@@ -954,28 +954,28 @@ request holds cells waits on its blocking cell like any other line, and
 step 3 of a serve skips the cells that the request holds. `tryAcquire`
 returns `undefined` when a claim stops its request.
 
-**How a cell is held.** `take` means that a call starts now. A hold is
+**How a cell is held.** `takeRoom` means that a call starts now. A hold is
 room for a call that may never start, so it has its own method, the
-optional `Cell.hold`:
+optional `Cell.reserveRoom`:
 
-- The admitter calls `hold` to take the room. The held room counts
+- The admitter calls `reserveRoom` to take the room. The held room counts
   against the cell's room, as a running call does.
 - When the request starts, the admitter calls `start(now)`, and gets the
   call's permit. A cell that measures latency counts from here, and not
   from the start of the hold.
-- When the request leaves, the admitter calls `giveBack()`. The cell
-  records no call, so a hold that ends this way leaves no trace in its
-  metrics. The capacity signals, so the room goes to the requests that
-  wait. This is the one undo in the design.
+- When the request leaves, the admitter calls the reservation's
+  `release()`. The cell records no call, so a hold that ends this way
+  leaves no trace in its metrics. The capacity signals, so the room goes
+  to the requests that wait. This is the one undo in the design.
 - A request that holds cells and waits on B is in B's waiting count, as
   any request that waits on B is.
-- A cell without `hold` can't be held. If a request has a claim on such a
-  cell, it holds nothing, and its claims stop no one. `concurrency` and
+- A cell without `reserveRoom` can't be held. If a request has a claim on
+  such a cell, it holds nothing, and its claims stop no one. `concurrency` and
   `adaptiveConcurrency` have the method. A remote bucket needs none when
   it is last in the list.
 
 This is a small form of today's `AllotmentReservation`, with `start` for
-`commit` and `giveBack` for `cancel`. Today every acquire goes through a
+`commit` and `release` for `cancel`. Today every acquire goes through a
 reservation. Here only a hold does: a request that starts at once is
 checked first and then taken, with nothing to cancel.
 
@@ -1058,7 +1058,7 @@ One cell per key. Its room comes back with time, so it does the work that
 - **Cells:** one, or one per partition.
 - **`hasRoom`:** by today's rules: in-flight below
   the limit, or the partition's guaranteed share and burst rules.
-- **`take`:** counts the call, and returns a permit with the start time,
+- **`takeRoom`:** counts the call, and returns a permit with the start time,
   the in-flight count at the start, the operation name, and the partition.
 - **Release:** lowers in-flight, and gives the limit its sample: RTT, the
   drop flag, and the weight. Stall detection works as today. Then it
@@ -1123,7 +1123,7 @@ Not decided now, but none of these needs an interface change later:
 
 - **Shared cell permits.** The admitter releases each cell permit exactly
   once, so `concurrency(n)` can return the same permit object from every
-  `take`. A call on a plain limit then costs one object, the admitter's
+  `takeRoom`. A call on a plain limit then costs one object, the admitter's
   permit.
 - **An optional `Cell.tryTake`**, as a fast path for an admitter with one
   capacity, if a benchmark shows that the second call costs enough to
@@ -1223,7 +1223,7 @@ same repo.
 - **A request that leaves a line** (abort, deadline): removed in constant
   time, and taken off the waiting count of the cell that it waited on.
 - **A request that leaves while it holds cells.** The admitter gives each
-  held cell back with `giveBack`, and serves the cells that the
+  held cell back with its reservation's `release`, and serves the cells that the
   capacities then name.
 - **A context whose cells change.** `cellOf` runs once, when the request
   joins. A permit keeps its own state, so its release is unaffected.
@@ -1315,7 +1315,7 @@ Tests to bring forward:
   gives its held cells back, and the room goes to the next request; a
   cell with `maxHeldPerCell` holds takes no more; a held cell's latency
   counts from `start`, and a hold that is given back records no call; a
-  claim on a cell without `hold` stops no one; with two splits that cross, no request is
+  claim on a cell without `reserveRoom` stops no one; with two splits that cross, no request is
   passed by a request more than `maxRankGap` behind it once it is first
   for its blocking cell.
 
