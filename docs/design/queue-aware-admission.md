@@ -418,8 +418,17 @@ This is an index, and not part of the rule. A line with a blocked cell
 can't start, whatever its other cells answer. So the admitter files the
 line under one cell that blocks it, and does not look at the line again
 until that cell changes. The list of capacities is checked in order, and
-the first blocked cell is the one the line waits on, so put the capacity
-that blocks most often first.
+the first blocked cell is the one the line waits on.
+
+**The order of the list.** As a default, put the capacity that blocks most
+often first, so that a line rarely has to move. The order also decides
+which cell hears of a request: a request counts only in the waiting count
+of the cell that blocks it. So a remote bucket that comes after a limit
+does not hear of a request while the limit blocks it, and by default it
+starts to fetch only when the request reaches it. That is a default, and
+not a property of the order: a capacity may fetch ahead by any rule of its
+own, for example from its recent rate of takes. So a capacity that is
+later in the list need not fetch later.
 
 For the index to give the rule's answer, the admitter keeps this true at
 all times:
@@ -664,8 +673,9 @@ same step. Requests that need only A can keep taking A whenever it frees,
 and the request can wait forever. Lines with the same cells are not
 affected, and neither is the common case of one shared limit plus a
 per-key bucket. A fix would let the oldest request keep the room it has
-while it waits for the rest, which risks deadlock. This design does not
-include one.
+while it waits for the rest, which risks deadlock, and brings back the
+undo that this design removes. This limit is accepted, and this design
+does not include a fix.
 
 ### 3. Remote capacities: leases
 
@@ -771,6 +781,9 @@ capacities, and `refuseAtOnce()` as the default wait policy.
 - `LimitAllotment` is `CallPermit`. One type, with one name exported from
   each package.
 - `Result<LimitAllotment>` is PR #17's `AdmissionResult`.
+- `acquire` takes `(context, signal)`, as every admitter does. Today's
+  `acquire({ context, signal })` goes away in the same breaking release.
+  There is no second form.
 - `withLimiter`, `makeLimitedFunction`, the HTTP middleware, and the
   factories keep their shapes.
 
@@ -829,7 +842,7 @@ What `@zingage/scheduling` needs, beyond what PR #17 has:
    partition, tenant, and priority. PR #17's plan already proposes
    `keyOf(context)` for this.
 5. **`CallPermit` releases return nothing**, and take the weight as a plain
-   number. Today they return a promise that is always settled, and take
+   number (decided, for now: it needs no object per release). Today they return a promise that is always settled, and take
    `{ itemCount }`. A release must update its capacity before it returns,
    because the handoff depends on it.
 6. **Terms and names.** The admitter's parts don't reuse "lane" or
@@ -893,7 +906,7 @@ same repo.
 
 | Today | After |
 | --- | --- |
-| `Limiter`, `LimitAllotment` | Kept. `Limiter` is an admitter, and `LimitAllotment` is `CallPermit`. |
+| `Limiter`, `LimitAllotment` | Kept. `Limiter` is an admitter, and `LimitAllotment` is `CallPermit`. `acquire({ context, signal })` becomes `acquire(context, signal)`. |
 | `AcquireStrategy`, `AllotmentReservation` | Replaced by `Capacity` and `Cell`. An adapter, `fromAcquireStrategy`, gives an old synchronous strategy one cell, for one release. An old async strategy has no adapter. |
 | `SemaphoreStrategy`, `PartitionedStrategy` | `adaptiveConcurrency()`, without and with `partitions`. |
 | `RedisTokenBucketStrategy` (`inner`, `appliesTo`) | `redisBucket()` in the `capacities` list. |
@@ -997,25 +1010,16 @@ Earlier drafts had these parts. This draft drops them:
 ## Open questions
 
 1. **Leases.** How long an unused token stays before it is given back. How
-   long the bucket fails open, and how it tries again. The waiting count leaves out requests
-   that wait on another cell first, so such a request waits one more round
-   trip when it reaches the bucket. Is a fetch-ahead option enough for
-   that?
+   long the bucket fails open, and how it tries again. Which fetch-ahead
+   rule, if any, the Redis bucket should have by default (see "The order
+   of the list").
 2. **The Redis script.** Granting up to `n` tokens changes the script that
    running processes share. Is a rolling deploy with both scripts safe? Not
    checked yet.
-3. **Requests that need several contended cells.** Accept the known limit,
-   or design a way for the oldest request to keep partial room?
-4. **The release argument.** A plain `weight` number, as 0.15 has, or
-   `{ itemCount }`, as PR #17 has? This draft picks the number, because it
-   needs no object per release.
-5. **`Limiter.acquire`'s signature.** Today it takes `{ context, signal }`.
-   An `Admitter` takes `(context, signal)`. Move `Limiter` to the admitter's
-   form, or keep both?
-6. **The once-only rule for permits.** Shared permits rely on the admitter
+3. **The once-only rule for permits.** Shared permits rely on the admitter
    releasing each permit once. Document that for third-party capacities, or
    keep shared permits to built-in ones?
-7. **Per-item cost.** A capacity that charges per item can't know a call's
+4. **Per-item cost.** A capacity that charges per item can't know a call's
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
    `CallPermit.bound?(itemCount)`. Wait for a consumer?
