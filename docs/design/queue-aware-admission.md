@@ -26,8 +26,7 @@ parts:
    has one or more *cells*, such as one partition of a concurrency limit,
    or one tenant's token bucket. It gives each request its cell, from the
    request's context. A cell answers one question, synchronously: may one
-   more call start now, and if not, when should the admitter ask again? A
-   cell *has room* when the answer is "yes".
+   more call start now? A cell *has room* when the answer is "yes".
 2. **One queue per admitter.** The admitter takes a list of capacities. A
    call starts only when every capacity's cell has room. Requests that
    can't start wait in the admitter. When anything changes, the admitter
@@ -147,7 +146,7 @@ waiting sets and for items.
 dispatcher, or a direct caller          admitter
   asks for a permit ───────────►  lines of requests, by rank
   gets a permit ◄──────────────   wait policy
-  releases the permit ─────────►        │ blockedUntil / take / onCellsChanged
+  releases the permit ─────────►        │ hasRoom / take / onCellsChanged
                                         ▼
                          capacities: [adaptiveConcurrency(...),
                                       redisBucket(fleet),
@@ -167,9 +166,8 @@ type Capacity<Context> = {
 
   /**
    * Stores a listener, and returns a function that removes it. The
-   * capacity calls the listener once per event, with every cell whose
-   * answer may have become earlier: after a release, a limit increase, or
-   * new tokens, and when an `Infinity` becomes a time.
+   * capacity calls the listener once per event, with every cell that may
+   * have got room: after a release, a limit increase, or new tokens.
    *
    * A capacity has at most one listener. A second call, while the first
    * listener is still stored, throws. See "One capacity, one admitter".
@@ -182,16 +180,16 @@ type Capacity<Context> = {
 type Cell<Context> = {
   /**
    * May one more call start now? Synchronous, and changes nothing.
-   * - `0`: yes. The cell has room.
-   * - a clock time: no. Ask again at that time. The cell has no room
-   *   before that time, unless its capacity signals.
-   * - `Infinity`: no. Wait for the capacity's signal.
+   *
+   * While a request waits on the cell, the answer goes from `false` to
+   * `true` only at a moment when the capacity signals, and names the
+   * cell. See "Room appears only with a signal".
    */
-  blockedUntil(now: number): number;
+  hasRoom(): boolean;
 
   /**
    * Counts one more call against the cell, and returns the permit that
-   * gives the room back. The caller must have got `0` from `blockedUntil`
+   * gives the room back. The caller must have got `true` from `hasRoom`
    * in the same synchronous step. Otherwise `take` throws a contract error.
    *
    * The caller must release the returned permit exactly once. The cell
@@ -219,8 +217,8 @@ cell holds no requests.
 
 **A cell's answer does not depend on which request asks.** It depends only
 on the cell's own state, and that state changes with each `take` and each
-release. For example, a cell that allows 9 calls answers `0` to nine
-requests in a row, with a `take` after each, and `Infinity` to the tenth,
+release. For example, a cell that allows 9 calls answers `true` to nine
+requests in a row, with a `take` after each, and `false` to the tenth,
 whichever request that is. If a capacity's answer depends on something
 else, for example a priority that may use reserved room, that thing is
 part of its cell.
@@ -232,22 +230,34 @@ and doesn't try the others.
 **The cell holds its own state.** The admitter keeps no copy of a cell's
 answer. It asks the cell, so the state lives in one place.
 
-**A time means "ask again then".** It is not a promise of room. At that time
-the admitter asks again, and the cell may give `0`, a later time, or
-`Infinity`. A capacity could set its own timer and signal instead. The
-interface has times because:
+**Room appears only with a signal.** While a request waits on a cell, the
+cell goes from blocked to having room only at a moment when its capacity
+signals, and names the cell. This is what lets the admitter work from
+signals alone, with no timer and no polling. With nobody waiting, a cell
+may get room silently: nothing is waiting to be told.
 
-- the admitter has one timer for all its cells, on one injectable clock;
-- a local token bucket needs no timer and never signals: its answer is a
-  function of `now`.
+- A concurrency limit follows this with no effort. Its room comes back
+  through a release or a limit increase, and it signals on both.
+- A capacity whose room comes back with time, such as a token bucket, has
+  to work for it. See `tokenBucket` in "The built-in capacities".
+- The model-based test catches a capacity that breaks this (see the plan):
+  the admitter would grant a new request where the rule grants a waiting
+  one.
+
+**Why the answer is a boolean, and not a time.** An earlier draft had
+`blockedUntil(now)`, which could answer "ask again at T". Then the
+admitter needed a timer, a list of cells by time, a check of that list at
+the start of every change, and a second way for a request to arrive. All
+of that served one capacity, the local token bucket. A capacity that knows
+when its room comes back can set its own timer and signal.
 
 **Check, then take.** The admitter asks every cell that a request needs,
-and calls `take` on each only when all of them answer `0`. It does both in
+and calls `take` on each only when all of them have room. It does both in
 one synchronous step, so no other code runs in between and no answer can
 change. So there is no reservation to commit or cancel, and nothing to
 undo.
 
-**Why not one `tryTake` that returns a permit or a time.** With one cell,
+**Why not one `tryTake` that returns a permit or nothing.** With one cell,
 that would be simpler. With several cells it is worse. When `tryTake`
 works on cell A and fails on cell B, the admitter must give A's room back.
 That is the undo that "check, then take" removes, with its costs: A's
@@ -255,9 +265,9 @@ permit is made and thrown away, A's give-back signals a change, so the
 admitter serves A again for nothing, and A's metrics see a call that never
 ran. `PartitionedStrategy` has reservations today for this reason.
 
-The admitter also needs the answer with no take: for the timer, and to
-choose the cell that a line waits on. So
-`blockedUntil` would stay, and `tryTake` would be a second way to ask.
+The admitter also needs the answer with no take, to choose the cell that
+a line waits on. So
+`hasRoom` would stay, and `tryTake` would be a second way to ask.
 
 **`take` returns a permit**, the same type that the admitter grants. Only
 the admitter holds it. See "Permits and release".
@@ -282,10 +292,8 @@ cell named would take the room, whatever the ranks.
 - The capacity doesn't know which cells have requests waiting, and doesn't
   need to. It names every cell that may have room, and the admitter skips
   the cells that no line waits on.
-- A capacity that never signals, such as a local token bucket, stores no
-  listener.
 
-**When a capacity may signal.** The admitter may call `blockedUntil` and
+**When a capacity may signal.** The admitter may call `hasRoom` and
 `take` on the cells before the listener returns. So the capacity calls its
 listener last, after its own state is up to date. This differs from PR
 #17's waiting-set listeners, which must not call the set back
@@ -306,7 +314,7 @@ says what to do.
   usually a need for different treatment by context, which one admitter
   gives:
   - different capacities for different requests: `cellOf` may return
-    `undefined`, and each capacity takes `appliesTo`;
+    `undefined`;
   - a different rank, timeout, or refusal delay for different requests:
     each may be a function of the context.
 - **If two admitters must draw on one resource**, the resource has to say
@@ -359,13 +367,14 @@ const admitter = createAdmitter<Ctx>({
 `acquire(context, signal)`.
 
 **Composition is the list.** A call starts when every capacity's cell for
-the context answers `0`. The admitter then calls `take` on each, and
+the context has room. The admitter then calls `take` on each, and
 grants its own permit (see "Permits and release"). No capacity wraps
 another.
 
-With no cell, the call starts at once, with a permit that does nothing. So
-a bypass is a context that no capacity applies to. `createAdmitter` also
-takes `appliesTo` as a short form for all its capacities.
+With no cell, the call starts at once, with a permit that does nothing.
+So a capacity can leave a request alone: its `cellOf` returns `undefined`.
+A capacity with a `keyOf` option does this when `keyOf` returns
+`undefined`.
 
 #### The rule
 
@@ -374,18 +383,15 @@ describe how the admitter follows the rule without a scan.
 
 > **Rule.** Whenever something changes, the admitter grants a permit to the
 > waiting request with the smallest rank, among those whose cells all
-> answer `0`. It repeats this until no waiting request can start. All of
+> have room. It repeats this until no waiting request can start. All of
 > it happens in the same synchronous step as the change.
 
-Three things are a change:
+Two things are a change:
 
 - **A request arrives.** For this step it counts as a waiting request. If
   it still waits when the step ends, the wait policy decides whether it
   may stay.
 - **A capacity signals**, through `onCellsChanged`.
-- **A time that a cell gave arrives.** The admitter has a timer for this.
-  If the timer fires late, the rule runs at the next change of any kind
-  after that time, or when the timer fires, whichever is first.
 
 A request that leaves (abort, deadline, refusal) is not a change, because
 it gives no room back. When two requests have the same rank, the one that
@@ -404,7 +410,7 @@ The goals follow from the rule:
 
 **The reference implementation is a scan.** Keep every waiting request in
 one list, in rank order. On each change, walk the list from the front, and
-grant each request whose cells all answer `0`. That is O(n) per change,
+grant each request whose cells all have room. That is O(n) per change,
 which is problem 3, so the admitter doesn't work this way. But it is a
 dozen lines, it is the rule as written, and the tests use it as the oracle
 (see the plan).
@@ -418,8 +424,6 @@ keeps:
   waits on now. A line with no requests is dropped.
 - **For each cell that lines wait on:** those lines, ordered by the rank of
   each line's first request.
-- **The cells that answered a time**, ordered by that time, and one timer
-  for the earliest.
 
 The admitter subscribes to each of its capacities once, with
 `onCellsChanged`.
@@ -444,11 +448,11 @@ all times:
 > At the end of every change, every line waits on exactly one of its
 > cells, and that cell is blocked.
 
-A blocked cell gets room only through a signal that names it, or when the
-time that it gave arrives. The admitter serves the cell in both cases (see
-"Cells whose time has come"). So no line can miss room. Its other cells may fill and empty while it
-waits, and the admitter ignores that: it asks them again when the cell that
-the line waits on changes.
+A cell that a line waits on gets room only with a signal that names it
+(see "Room appears only with a signal"), and the admitter serves every
+cell that a signal names. So no line can miss room. Its other cells may
+fill and empty while it waits, and the admitter ignores that: it asks
+them again when the cell that the line waits on changes.
 
 What the index saves, compared with the scan:
 
@@ -460,61 +464,33 @@ What the index saves, compared with the scan:
 - **A true waiting count.** A cell hears only of the requests that it
   blocks (see "The waiting count").
 - **A cheap fast path.** A cell that a line waits on is blocked. So a
-  request whose cells all answer `0` competes with no line, and the
+  request whose cells all have room competes with no line, and the
   admitter needs no lookup to know it.
-
-**Cells whose time has come.** A cell that answered a time T gets room at
-T with no signal. So every change starts the same way: the admitter adds
-each cell whose time is now or earlier to the set of cells to serve. The
-check costs one comparison when no time has come.
-
-This makes the index follow the rule exactly, even when the timer fires
-late. Take a line that waits on a bucket that answered T. Another of its
-cells changes after T, and before the timer fires. The bucket's time has
-come, so the admitter serves both cells together, and the line is granted,
-as the scan would grant it.
 
 #### When a request arrives
 
-The admitter looks up the request's cells with `cellOf`. Like every
-change, the arrival first adds the cells whose time has come to the set of
-cells to serve. Then:
+The admitter looks up the request's cells with `cellOf`. Then:
 
-1. **Fast path.** If that set is empty, and every one of the request's
-   cells answers `0`: `take` each cell and grant the permit. The request
-   never joins a line. `tryAcquire` does only this step, and returns
-   `undefined` if it fails.
-2. **A cell is blocked, and the set is empty.** This is the usual way to
-   start waiting. The request can't start in this step, so the wait
-   policy is checked now, and may refuse it. Otherwise the request joins
-   its line, at its place by rank. A new line waits on the first of its
-   cells that is blocked, in list order. Nothing is served.
-3. **The set is not empty.** This is rare: it needs a cell whose time came
-   before the timer fired. The request joins its line. A new line waits
-   on its first blocked cell, or on its first cell if none is blocked,
-   and that cell joins the set. The admitter serves the set. If the
-   request still waits after the serve, the wait policy is checked, and
-   may refuse it.
+1. **Fast path.** If every one of the request's cells has room: `take`
+   each cell and grant the permit. The request never joins a line.
+   `tryAcquire` does only this step, and returns `undefined` if it fails.
+2. **Otherwise a cell is blocked.** The wait policy is checked, and may
+   refuse the request. If not, the request joins its line, at its place
+   by rank. A new line waits on the first of its cells that is blocked,
+   in list order. Nothing is served.
 
 **Why the fast path follows the rule.** It is the rule's "a request
 arrives" case, without the scan. At the end of every change, no waiting
 request can start, and every line waits on a blocked cell. Room appears
-after that only through a signal, which is a change of its own, or
-through a time that has come, which makes the set non-empty. So when the
-set is empty and the request's cells all answer `0`, the request is the
-only candidate, and it is granted. This synchronous handoff is what fixes
-starvation (problem 2).
-
-**Why step 3 joins before it serves.** The lines that wait on a cell whose
-time has come compete with the new request. Serving them with the new
-request in its line gives the room out in rank order. Serving them first,
-and then trying the fast path, would put the new request behind them even
-when its rank is smaller.
+after that only with a signal, which is a change of its own. So when the
+request's cells all have room, no line waits on any of them, the request
+is the only candidate, and it is granted. This synchronous handoff is
+what fixes starvation (problem 2).
 
 **When the wait policy is checked.** The rule says: when the request still
 waits at the end of the step. Step 2 checks before the request joins,
 which is the same thing, because a request with a blocked cell can't be
-granted in that step. Step 3 checks after the serve.
+granted in that step.
 
 **The fast path looks only at the request's own cells.** PR #17's contract
 says that `tryAcquire` must return `undefined` while any request waits in
@@ -529,17 +505,11 @@ To serve cells is to give their room to the lines that wait on them, in
 rank order.
 
 **One set of cells to serve.** The admitter keeps a set of cells to serve.
-Three things add to it, and do nothing else:
-
-- every change adds each cell whose time has come;
-- a signal adds every cell that it names;
-- an arrival adds one cell, in its rare case only (step 3 of "When a
-  request arrives").
+A signal adds every cell that it names, and nothing else adds to the set.
 
 The admitter serves the whole set once, at the end of its outermost entry:
-a release, a signal from outside a release, a timer, or an arrival. So
-the cells of one event are always served together, however many signals
-the event causes:
+a release, or a signal from outside a release. So the cells of one event
+are always served together, however many signals the event causes:
 
 - A permit for several cells releases every cell's permit first. Each
   release may signal. The cells are served once, after the last release.
@@ -554,13 +524,11 @@ The steps of a serve:
 1. **Pick a line.** Among the lines that wait on the cells being served,
    take the line whose first request has the smallest rank. If no line
    waits, stop.
-2. **Ask the cell that the line waits on:** `blockedUntil(now)`.
-   - Not `0`: if the answer is a time, note it for the timer. This cell is
-     no longer being served. Go to 1.
+2. **Ask the cell that the line waits on:** `hasRoom()`.
+   - No room: this cell is no longer being served. Go to 1.
 3. **Ask the line's other cells**, in list order.
    - **One of them is blocked.** The line stops waiting on its cell and
-     waits on that one. Nothing is taken. If that cell answered a time,
-     note it for the timer. Go to 1.
+     waits on that one. Nothing is taken. Go to 1.
    - **None is blocked.** `take` each of the line's cells, and grant the
      permit to the line's first request. If the line has more requests, it
      keeps waiting on its cell, at the place of its new first request. Go
@@ -575,7 +543,7 @@ Why each step is as it is:
   cells. With a small heap of the cells, keyed by the rank of each cell's
   first line, the pick costs O(log k) for k cells.
 - **Step 2 asks before every grant**, because a signal only says that the
-  answer may have changed, and because an earlier `take` in this serve may
+  cell may have got room, and because an earlier `take` in this serve may
   have used the room. That `take` may have been on another cell: when two
   partitions burst into the same slack, the first grant leaves the second
   partition blocked.
@@ -584,8 +552,8 @@ Why each step is as it is:
   takes nothing with it, so there is nothing to undo, and no deadlock.
 - **The loop ends.** Each pass grants a permit, moves a line to a blocked
   cell, or stops serving a cell. A blocked cell can't get room back during
-  the serve, because a serve only takes room, and a `take` never makes a
-  cell's answer earlier.
+  the serve, because a serve only takes room, and a `take` never gives a
+  cell room.
 
 With one cell, this is a plain queue: grant in rank order until the cell is
 blocked again. The cost of a serve grows with the number of cells named,
@@ -642,10 +610,10 @@ Line Y's requests draw from A only. A is free, and B is full.
 | Event | What the admitter does | After |
 | --- | --- | --- |
 | Request 1 arrives for X. | B is blocked. Request 1 joins X. X waits on B, its first blocked cell. | X waits on B. A is still free, and X holds none of it. |
-| Request 2 arrives for Y, with a larger rank than request 1. | Fast path: A answers `0`. `take` A, and grant. | Request 2 runs. A is full. Request 2 passed request 1. |
-| B's call ends. Its capacity signals B. | Serve B. Step 1: X. Step 2: `0`. Step 3: A is blocked, so X moves to A. Step 1: no line. Stop. | X waits on A. B is free, and X holds none of it. |
+| Request 2 arrives for Y, with a larger rank than request 1. | Fast path: A has room. `take` A, and grant. | Request 2 runs. A is full. Request 2 passed request 1. |
+| B's call ends. Its capacity signals B. | Serve B. Step 1: X. Step 2: B has room. Step 3: A is blocked, so X moves to A. Step 1: no line. Stop. | X waits on A. B is free, and X holds none of it. |
 | Request 3 arrives for Y, with the largest rank. | A is blocked. Request 3 joins Y, and Y waits on A. | X and Y wait on A. |
-| Request 2's call ends. Its capacity signals A. | Serve A. Step 1: X, because request 1 has a smaller rank than request 3. Step 2: `0`. Step 3: B answers `0`, so `take` A and B, and grant request 1. Step 1: Y. Step 2: A is blocked. Stop. | Request 1 runs. Y waits on A. |
+| Request 2's call ends. Its capacity signals A. | Serve A. Step 1: X, because request 1 has a smaller rank than request 3. Step 2: A has room. Step 3: B has room, so `take` A and B, and grant request 1. Step 1: Y. Step 2: A is blocked. Stop. | Request 1 runs. Y waits on A. |
 
 If B had filled again before the last row, step 3 would move X back to B,
 and the next pass would grant request 3. So request 1 can be passed more
@@ -805,19 +773,19 @@ does not include a fix.
 A remote resource can't answer synchronously, so its capacity keeps tokens
 locally:
 
-- `blockedUntil` gives `0` when the cell has a local token.
-- With no token, the cell answers `Infinity`. `blockedUntil` starts
-  nothing. The cell starts a fetch, in the background, when its waiting
+- The cell has room when it has a local token.
+- With no token, the cell is blocked. `hasRoom` starts nothing. The cell
+  starts a fetch, in the background, when its waiting
   count leaves zero (`recordWaitingCountChange`). It fetches as many
   tokens as the count says, in one round trip.
 - When tokens arrive, the capacity signals. The admitter gives each token to
   the request that ranks first at that time. No request holds a local slot
   during the round trip (problem 7).
-- When the remote says "none until T", the cell answers T, and the
-  capacity signals if the cell had answered `Infinity`.
+- When the remote says "none until T", the cell stays blocked, and
+  fetches again at T with its own timer.
 - When the remote doesn't answer, the cell's own fetch timeout ends the
-  fetch. The Redis bucket then fails open, as today: the cell answers `0`
-  for a short time, then tries the remote again.
+  fetch. The Redis bucket then fails open, as today: the capacity signals,
+  and the cell has room for a short time. Then it tries the remote again.
 - A token with no taker stays for the next request of the cell. Tokens
   that nobody uses for a while are given back.
 
@@ -841,14 +809,22 @@ capacity only supplies its two remote calls.
 `createAdmitter({ capacities: [concurrency(n)] })`.
 
 **`tokenBucket({ size, refillPerSecond, keyOf? })`** (scheduling): local.
-One cell per key. Its answer is `0` or the time of the next token. It never
-signals.
+One cell per key. Its room comes back with time, so it does the work that
+"Room appears only with a signal" asks for:
+
+- **With nobody waiting**, it works out its tokens from the clock when it
+  is asked. It needs no timer.
+- **While a request waits** (its waiting count is above zero, so it has
+  `recordWaitingCountChange`), it sets a timer for its next token. It
+  adds tokens only when the timer fires, and then signals. So a late
+  timer can't give room to a new request ahead of the ones that wait.
+- It takes a clock and a timer as options, for tests.
 
 **`adaptiveConcurrency({ limit, partitions?, operationNameFor?, ... })`**
 (`adaptive-concurrency`):
 
 - **Cells:** one, or one per partition.
-- **`blockedUntil`:** `0` or `Infinity`, by today's rules: in-flight below
+- **`hasRoom`:** by today's rules: in-flight below
   the limit, or the partition's guaranteed share and burst rules.
 - **`take`:** counts the call, and returns a permit with the start time,
   the in-flight count at the start, the operation name, and the partition.
@@ -908,14 +884,13 @@ Not decided now, but none of these needs an interface change later:
 - **An optional `Cell.tryTake`**, as a fast path for an admitter with one
   capacity, if a benchmark shows that the second call costs enough to
   matter.
-- **No allocation to ask.** `blockedUntil` returns a number.
+- **No allocation to ask.** `hasRoom` returns a boolean.
 - **No promise on the fast path.** `tryAcquire` is synchronous end to end,
   for every capacity, because every check is.
 - **No state lookups.** The admitter can keep its lines on the cell objects,
   not in maps.
 - **Rank structures.** A rank is a number, so a line can be a list, a heap,
   or buckets, by policy.
-- **One timer per admitter**, not per request or per cell.
 - **Ranks with state**, such as weighted fairness. See "Rank".
 - **Resolve a context once.** A dispatcher asks again and again for the
   same context. A later `admitter.lineFor(context)` could return a handle
@@ -934,8 +909,8 @@ What `@zingage/scheduling` needs, beyond what PR #17 has:
    against the PR's benchmark. The dispatcher doesn't change.
 2. **A narrower `tryAcquire` rule.** `tryAcquire` is the synchronous fast
    path: it returns a permit, or `undefined` to say "call `acquire`". It
-   returns `undefined` only when one of the request's cells is blocked, or
-   the time of some cell has come and that cell is not yet served. PR #17's
+   returns `undefined` only when one of the request's cells is blocked. PR
+   #17's
    rule, `undefined` whenever any request waits in the admitter, is too
    broad. See "When a request arrives".
 3. **"Not now" never reaches the dispatcher.** A blocked cell makes a
@@ -1035,12 +1010,12 @@ and starvation bugs.
    #17 does (see "The model-based test" below).
 3. **Adaptive capacity.** `adaptiveConcurrency` with partitions, and
    `Limiter` on `createAdmitter`. Bring the tests forward.
-4. **Time and leases.** `tokenBucket`, the admitter's timer, `leased`, and
+4. **Time and leases.** `tokenBucket`, `leased`, and
    `redisBucket` with the changed script.
 5. **Policies.** `lifo`, `priority`, and `delayedRefusals`.
 
 **The model-based test.** The model is the reference implementation from
-"The rule". It shares no code with the admitter's lines and timer.
+"The rule". It shares no code with the admitter's lines.
 
 - **Inputs.** A property test generates the capacities, the rank, the
   wait policy, and a sequence of events: a request arrives with a context, a
@@ -1048,11 +1023,10 @@ and starvation bugs.
 - **Check.** The same events go to the model and to the admitter. After
   each event, both must have granted the same requests in the same order,
   and must hold the same waiting requests.
-- **The match is exact**, with and without time-based cells. Any
-  difference is a bug.
-- **Time.** The test uses a fake clock. Advancing the clock and firing
-  the timer are separate events, so the test also covers a timer that
-  fires late.
+- **The match is exact.** Any difference is a bug, in the admitter or in
+  a capacity that gave a waiting request room with no signal.
+- **Time.** The test uses a fake clock for timeouts, ranks, and the
+  timers of time-based capacities. A late timer is one of its events.
 
 The model test comes with step 2. There its capacities are plain limits
 and a test capacity whose cells share room, several to a list. It grows
@@ -1070,8 +1044,10 @@ Tests to bring forward:
 - new: a second release of a permit changes nothing and is reported; the
   admitter's permit gives no way to reach a cell's permit;
 - new: a release goes to the partition that admitted the call even when
-  the resolver's answer changes; a bucket waiter is tried at its time and
-  not on unrelated releases; a request waits through a slow or failed
+  the resolver's answer changes; a bucket waiter is tried when its bucket signals, and
+  not on unrelated releases; a token bucket with a waiter gets room only
+  when it signals, even when its timer fires late; a request waits
+  through a slow or failed
   fetch and is never refused by it; a capacity names, in one call, every
   cell whose answer may have become earlier; partitions that burst into
   the same slack are served in rank order; a line that needs two cells of
@@ -1097,6 +1073,11 @@ Earlier drafts had these parts. All were dropped:
   admitter registered on each cell, and the cell called back into it, both
   to signal room and to read the waiting count. That tied the two signals
   to one object, and signalled one cell at a time. See "The two signals".
+- **`blockedUntil(now)`, and a timer in the admitter.** A cell could answer
+  "ask again at T". See "Why the answer is a boolean" in section 1.
+- **`appliesTo` on `createAdmitter` and on every capacity.** `cellOf`
+  returning `undefined` does the same. Only `redisBucket` keeps the
+  option, which `RedisTokenBucketStrategy` has today.
 - **A single `tryTake`.** See "Why not one `tryTake`" in section 1.
 - **A set of eligible lines across all cells.** A line now waits on one
   cell.
