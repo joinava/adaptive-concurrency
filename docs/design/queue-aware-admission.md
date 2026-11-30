@@ -36,8 +36,10 @@ parts:
    smallest goes first. A *wait policy* decides whether a request may wait,
    and until when.
 
-Every check is synchronous. A remote resource, such as a Redis bucket, keeps
-a local lease of tokens and refills it in the background.
+An option, `reservations`, bounds how often a request that needs several
+cells can be passed. Every check is synchronous. A remote resource, such as
+a Redis bucket, keeps a local lease of tokens and refills it in the
+background.
 
 `adaptive-concurrency` keeps its limit algorithms, and supplies the adaptive
 concurrency capacity and the `Limiter` API. The Redis package supplies a
@@ -51,8 +53,8 @@ admitter:
 - **Concurrency limits**, fixed or adaptive. An adaptive limit learns from
   each call's latency and drops, as today.
 - **Time-based limits**, such as a local or a Redis token bucket. A request
-  that a bucket blocks is tried again when the bucket expects tokens, not
-  on unrelated releases.
+  that a bucket blocks is tried again when the bucket signals that it has
+  tokens, not on unrelated releases.
 - **Composition.** A call is admitted only when several capacities all have
   room, for example an adaptive limit, a fleet-wide bucket, and a
   per-tenant bucket. No capacity wraps another.
@@ -62,7 +64,8 @@ admitter:
   increase goes to a waiting request that can use it. A new request never
   takes it first.
 - **No passing without a bound.** A request that needs several capacities
-  is not passed again and again by requests that need fewer of them.
+  is not passed again and again by requests that need fewer of them. The
+  `reservations` option gives the bound.
 - **Many scheduling policies.** Priority between partitions or tenants,
   guaranteed shares with bursting, and backlog limits and timeouts.
 - **Batching.** The admitter works with the dispatcher's late binding: work
@@ -82,8 +85,9 @@ admitter:
 - **"OR" composition between capacities.** A partition's "guaranteed share,
   or global slack" rule is an OR, but it stays inside one capacity, which
   knows which side to charge.
-- **Reservations by default.** A request that needs several contended cells can
-  wait until its timeout unless the `reservations` option is set. See "Reservations".
+- **Reservations by default.** A request that needs several contended cells
+  can wait until its timeout unless the `reservations` option is set. See
+  "Reservations".
 
 ## Problems this design fixes
 
@@ -112,9 +116,9 @@ In today's `adaptive-concurrency`:
 In combining the scheduling prototype with today's `Limiter`:
 
 8. **Two queues.** A `Limiter` behind an adapter would keep its own backlog
-   behind the dispatcher's waiting set. A request that waits in one queue and
-   then another holds the first capacity while it waits for the second, or
-   gives it back and loses its place.
+   behind the dispatcher's waiting set. A request that waits in one queue
+   and then another holds the first capacity while it waits for the second,
+   or gives it back and loses its place.
 9. **`tryAcquire` blocks on any waiter.** The prototype's contract says
    `tryAcquire` must return `undefined` while other requests wait. With
    partitions, a waiter for a full partition then blocks a new request for
@@ -149,11 +153,13 @@ waiting sets and for items.
 dispatcher, or a direct caller          admitter
   asks for a permit ───────────►  lines of requests, by rank
   gets a permit ◄──────────────   wait policy
-  releases the permit ─────────►        │ hasRoom / take / handleCellsChanged
-                                        ▼
-                         capacities: [adaptiveConcurrency(...),
-                                      redisBucket(fleet),
-                                      redisBucket(bulk, { appliesTo: isBulk })]
+  releases the permit ─────────►        │ hasRoom / takeRoom
+                                        ▼ ▲ handleCellsChanged
+                         capacities: [
+                           adaptiveConcurrency(...),
+                           redisBucket({ bucket: fleet }),
+                           redisBucket({ bucket: bulk, appliesTo: isBulk }),
+                         ]
 ```
 
 ### 1. Capacities and cells
@@ -193,7 +199,8 @@ type Cell<Context> = {
   /**
    * Counts one more call against the cell, and returns the permit that
    * gives the room back. The caller must have got `true` from `hasRoom`
-   * in the same synchronous step. Otherwise `takeRoom` throws a contract error.
+   * in the same synchronous step. Otherwise `takeRoom` throws a contract
+   * error.
    *
    * The caller must release the returned permit exactly once. The cell
    * may rely on that, and need not guard against a second release.
@@ -239,12 +246,12 @@ cell holds no requests.
 - A per-tenant bucket has one cell per bucket key.
 
 **A cell's answer does not depend on which request asks.** It depends only
-on the cell's own state, and that state changes with each `takeRoom` and each
-release. For example, a cell that allows 9 calls answers `true` to nine
+on the cell's own state, and that state changes with each `takeRoom` and
+each release. For example, a cell that allows 9 calls answers `true` to nine
 requests in a row, with a `takeRoom` after each, and `false` to the tenth,
-whichever request that is. If a capacity's answer depends on something
-else, for example a priority that may use reserved room, that thing is
-part of its cell.
+whichever request that is. If a capacity's answer depends on something else,
+for example a priority that may use reserved room, that thing is part of its
+cell.
 
 That is what lets the admitter skip work: while a cell is blocked, it is
 blocked for every request that draws from it, so the admitter asks once
@@ -274,12 +281,12 @@ the start of every change, and a second way for a request to arrive. All
 of that served one capacity, the local token bucket. A capacity that knows
 when its room comes back can set its own timer and signal.
 
-**Check, then take.** The admitter asks every cell that a request needs,
-and calls `takeRoom` on each only when all of them have room. It does both in
+**Check, then take.** The admitter asks every cell that a request needs, and
+calls `takeRoom` on each only when all of them have room. It does both in
 one synchronous step, so no other code runs in between and no answer can
-change. So there is no reservation to commit or cancel, and nothing to
-undo. The one exception is a reservation, which the `reservations` option adds (see
-"Reservations").
+change. So nothing is taken that may have to be given back, and there is
+nothing to undo. The one exception is a reservation, which only the
+`reservations` option adds (see "Reservations").
 
 **Why not one `tryTake` that returns a permit or nothing.** With one cell,
 that would be simpler. With several cells it is worse. When `tryTake`
@@ -287,14 +294,15 @@ works on cell A and fails on cell B, the admitter must give A's room back.
 That is the undo that "check, then take" removes, with its costs: A's
 permit is made and thrown away, A's give-back signals a change, so the
 admitter serves A again for nothing, and A's metrics see a call that never
-ran. `PartitionedStrategy` has reservations today for this reason.
+ran. `PartitionedStrategy` uses today's `AllotmentReservation`, with its
+`commit` and `cancel`, for this reason.
 
-The admitter also needs the answer with no take, to choose the cell that
-a line waits on. So
-`hasRoom` would stay, and `tryTake` would be a second way to ask.
+The admitter also needs the answer with no take, to choose the cell that a
+line waits on. So `hasRoom` would stay, and `tryTake` would be a second way
+to ask.
 
-**`takeRoom` returns a permit**, the same type that the admitter grants. Only
-the admitter holds it. See "Permits and release".
+**`takeRoom` returns a permit**, the same type that the admitter grants.
+Only the admitter holds it. See "Permits and release".
 
 #### The two signals
 
@@ -330,10 +338,10 @@ synchronously. The admitter needs the synchronous call for its handoff
 is then the only code that has the capacity and its cells. PR #17 gives a
 waiting set to a dispatcher in the same way, as a `MakeWaitingSet`.
 
-- **No other code can call `hasRoom`, `takeRoom`, or `reserveRoom`.** These methods
-  have rules: check and take in one step, release each permit once, start
-  or release each reservation once. Only the admitter follows them, and only
-  the admitter can reach them.
+- **No other code can call `hasRoom`, `takeRoom`, or `reserveRoom`.** These
+  methods have rules: check and take in one step, release each permit once,
+  start or release each reservation once. Only the admitter follows them,
+  and only the admitter can reach them.
 - **One capacity has one admitter**, with no check at run time. The signal
   is an argument of the maker, so a capacity has no method that takes a
   listener, and a second admitter has nothing to call.
@@ -399,7 +407,10 @@ cell were not blocked.
 
 ```ts
 const admitter = createAdmitter<Ctx>({
-  capacities: [adaptiveConcurrency({ limit, partitions }), redisBucket({ bucket, keyOf })],
+  capacities: [
+    adaptiveConcurrency({ limit, partitions }),
+    redisBucket({ bucket, keyOf }),
+  ],
   rank: priority({ priorityOf: (c) => c.priority, agingMs: 2_000 }),
   waitPolicy: { maxWaiting: { perLine: 1_000 }, timeoutMs: 5_000 },
   reservations: { maxRankGap: 1_000 },
@@ -415,10 +426,10 @@ the context has room. The admitter then calls `takeRoom` on each, and
 grants its own permit (see "Permits and release"). No capacity wraps
 another.
 
-With no cell, the call starts at once, with a permit that does nothing.
-So a capacity can leave a request alone: its `cellOf` returns `undefined`.
-A capacity with a `keyOf` option does this when `keyOf` returns
-`undefined`.
+With no cell, the call starts at once. The admitter's permit then has no
+cell permit to release. So a capacity can leave a request alone: its
+`cellOf` returns `undefined`. A capacity with a `keyOf` option does this
+when `keyOf` returns `undefined`.
 
 #### The rule
 
@@ -461,11 +472,11 @@ which is problem 3, so the admitter doesn't work this way. But it is a
 dozen lines, it is the rule as written, and the tests use it as the oracle
 (see the plan).
 
-**With the `reservations` option, the rule has a second part.** Before a request
-takes a cell's room, a request far enough ahead of it that needs the same
-cell may reserve the cell's room. "Reservations" gives that part, and the
-scan's form of it. The subsections before "Reservations" describe the admitter
-without the option.
+**With the `reservations` option, the rule has a second part.** Before a
+request takes a cell's room, a request far enough ahead of it that needs the
+same cell may reserve the cell's room. "Reservations" gives that part, and
+the scan's form of it. The subsections before "Reservations" describe the
+admitter without the option.
 
 #### Following the rule without a scan: lines
 
@@ -477,25 +488,22 @@ keeps:
 - **For each cell that lines wait on:** those lines, ordered by the rank of
   each line's first request.
 
-The admitter makes each of its capacities once, and gives each the
-function that it calls to signal.
-
 **A line waits on one cell at a time, and keeps nothing while it waits.**
-(With the `reservations` option, its first request may have reservations on cells
-that come before the one it waits on.) This is an index, and not part of the rule. A line with a blocked cell
-can't start, whatever its other cells answer. So the admitter files the
-line under one cell that blocks it, and does not look at the line again
-until that cell changes. The list of capacities is checked in order, and
-the first blocked cell is the one the line waits on.
+(With the `reservations` option, its first request may have reservations on
+cells that come before the one it waits on.) This is an index, and not part
+of the rule. A line with a blocked cell can't start, whatever its other
+cells answer. So the admitter files the line under one cell that blocks it,
+and does not look at the line again until that cell changes. The list of
+capacities is checked in order, and the first blocked cell is the one the
+line waits on.
 
 **The order of the list.** As a default, put the capacity that blocks most
-often first, so that a line rarely has to move. The order also decides
-which cell hears of a request, because a request counts only in the
-waiting count of the cell that blocks it. So a remote bucket that comes
-after a limit does not hear of a request while the limit blocks it, and
-starts to fetch only when the request reaches it. With the
-`reservations` option, the order also decides what a request may reserve: see "The order of
-the list, with reservations".
+often first, so that a line rarely has to move. The order also decides which
+cell hears of a request (see "The waiting count"). A remote bucket that
+comes after a limit does not hear of a request while the limit blocks it,
+and starts to fetch only when the request reaches it. With the
+`reservations` option, the order also decides what a request may reserve:
+see "The order of the list, with reservations".
 
 For the index to give the rule's answer, the admitter keeps this true at
 all times:
@@ -526,9 +534,10 @@ What the index saves, compared with the scan:
 
 The admitter looks up the request's cells with `cellOf`. Then:
 
-1. **Fast path.** If every one of the request's cells has room: call `takeRoom`
-   on each cell and grant the permit. The request never joins a line.
-   `tryAcquire` does only this step, and returns `undefined` if it fails.
+1. **Fast path.** If every one of the request's cells has room: call
+   `takeRoom` on each cell and grant the permit. The request never joins a
+   line. `tryAcquire` does only this step, and returns `undefined` if it
+   fails.
 2. **Otherwise a cell is blocked.** The wait policy is checked, and may
    refuse the request. If not, the request joins its line, at its place
    by rank. A new line waits on the first of its cells that is blocked,
@@ -584,10 +593,10 @@ The steps of a serve:
 3. **Ask the line's other cells**, in list order.
    - **One of them is blocked.** The line stops waiting on its cell and
      waits on that one. Nothing is taken. Go to 1.
-   - **None is blocked.** Call `takeRoom` on each of the line's cells, and grant the
-     permit to the line's first request. If the line has more requests, it
-     keeps waiting on its cell, at the place of its new first request. Go
-     to 1.
+   - **None is blocked.** Call `takeRoom` on each of the line's cells, and
+     grant the permit to the line's first request. If the line has more
+     requests, it keeps waiting on its cell, at the place of its new first
+     request. Go to 1.
 
 Why each step is as it is:
 
@@ -598,10 +607,10 @@ Why each step is as it is:
   cells. With a small heap of the cells, keyed by the rank of each cell's
   first line, the pick costs O(log k) for k cells.
 - **Step 2 asks before every grant**, because a signal only says that the
-  cell may have got room, and because an earlier `takeRoom` in this serve may
-  have used the room. That `takeRoom` may have been on another cell: when two
-  partitions burst into the same slack, the first grant leaves the second
-  partition blocked.
+  cell may have got room, and because an earlier `takeRoom` in this serve
+  may have used the room. That `takeRoom` may have been on another cell:
+  when two partitions burst into the same slack, the first grant leaves the
+  second partition blocked.
 - **Step 3 moves a line that can't start**, so that the next line can use
   the room. This is what prevents head-of-line blocking. The moved line
   takes nothing with it, so there is nothing to undo, and no deadlock.
@@ -617,9 +626,9 @@ so a capacity whose cells don't affect each other costs the same as it
 would with one call per cell.
 
 **Handoff is synchronous.** A permit's release updates the capacity, the
-capacity signals, and the admitter serves the cells, all before
-the release returns. No new request can run in between. PR #17's
-`ConcurrencyLimit` already grants inside its release.
+capacity signals, and the admitter serves the cells, all before the release
+returns. No new request can run in between. PR #17's `ConcurrencyLimit`
+already grants inside its release.
 
 A grant resolves a promise, so the caller's code runs later, and not
 inside the serve.
@@ -628,20 +637,20 @@ inside the serve.
 
 There are two permits for each call, of the same type:
 
-- **A cell's permit** comes from `takeRoom`. It keeps what its release needs,
-  for example its partition and start time, so a release never runs a
+- **A cell's permit** comes from `takeRoom`. It keeps what its release
+  needs, for example its partition and start time, so a release never runs a
   resolver again (problem 5). Only `takeRoom` makes a permit, so nothing can
-  release room that was never taken. Both `onAllotmentReleased` methods
-  go away (problem 6).
+  release room that was never taken. Both `onAllotmentReleased` methods go
+  away (problem 6).
 - **The admitter's permit** is the one the caller gets. The admitter
   always grants its own permit, whatever the number of cells, and keeps
   the cell permits.
 
 **A permit means that the call has started.** A cell counts the call, and
-may measure its latency, from the `takeRoom`. So whoever gets a permit starts
-the call at once. If it will start nothing after all, it releases the
-permit at once with `releaseAndIgnore`. Room for a call that has not
-started is a reservation, and only the admitter makes one (see "Reservations").
+may measure its latency, from the `takeRoom`. So whoever gets a permit
+starts the call at once. If it will start nothing after all, it releases the
+permit at once with `releaseAndIgnore`. Room for a call that has not started
+is a reservation, and only the admitter makes one (see "Reservations").
 
 **A second release.** The rule differs between the two permits:
 
@@ -680,15 +689,15 @@ admitter has no `reservations` option.
 
 If B had filled again before the last row, step 3 would move X back to B,
 and the next pass would grant request 3. So request 1 can be passed more
-than once, and nothing bounds it. The `reservations` option does: see "Reservations".
+than once, and nothing bounds it. The `reservations` option does: see
+"Reservations".
 
 **Why request 2 may pass request 1.** The other choice is to make new
 requests for A wait behind X while X waits on B. Then A's room stays unused
 for as long as B is full, which is head-of-line blocking. The rule never
 leaves room unused for a request that can't start. With `reservations`,
-request 2
-may still pass request 1 here, as long as request 1 is not first for B,
-or request 2 is at most `maxRankGap` behind it.
+request 2 may still pass request 1 here, as long as request 1 is not first
+for B, or request 2 is at most `maxRankGap` behind it.
 
 #### Rank
 
@@ -775,12 +784,12 @@ A refused request resolves `acquire` with `{ ok: false, error }`. For a
 dispatcher, that is PR #17's refusal: the waiting set cancels one call's
 items.
 
-A cell's time plays no part in a refusal. A request that is blocked by a
-cell whose time is after the request's timeout still waits, and is refused
-when the timeout passes. Refusing it on arrival, with a `retryAfter`, is
-left out: the cell's time says when the cell next has room, and not when
-this request would get it, so with requests ahead in the line the check
-would be wrong.
+A cell plays no part in a refusal. A cell says only whether it has room,
+and not when it will. So a request that a cell blocks waits, and is
+refused only when its timeout passes. A refusal on arrival with a
+`retryAfter` is left out. Even a cell that knew when it next has room
+could not say when this request would get it, so with requests ahead in
+the line the check would be wrong.
 
 **`delayedRefusals`** holds back a refusal on arrival for `delayMs`, as
 backpressure on a caller that would retry at once. It is today's
@@ -827,11 +836,10 @@ in the wait policy are for direct callers.
 #### Reservations: requests that need several contended cells
 
 **The problem.** A request that needs cells A and B starts only when both
-have room in the same step. Without reservations, it keeps neither while
-it
-waits. So it can wait until its timeout when two things stay true
-together: requests that don't need B keep A full, and requests that don't
-need A take B's room as it appears.
+have room in the same step. Without reservations, it keeps neither while it
+waits. So it can wait until its timeout when two things stay true together:
+requests that don't need B keep A full, and requests that don't need A take
+B's room as it appears.
 
 This hits two splits that cross. Take a limit with a partition per
 priority, and a bucket per site, which is what the monorepo's EMR clients
@@ -887,9 +895,9 @@ Then the first request takes the room that is left, if any.
 Why each part is as it is:
 
 - **Only a request that is first for its blocking cell may reserve.** A
-  request with others ahead of it for B could not use A yet. If it
-  reserved A, A would stand unused for as long as those others take. So a pass by
-  a request that needs A is harmless until the request is next for B.
+  request with others ahead of it for B could not use A yet. If it reserved
+  A, A would stand unused for as long as those others take. So a pass by a
+  request that needs A is harmless until the request is next for B.
 - **`maxRankGap` says which passes are allowed.** A request a little
   behind may still go first. A request far behind may not. The gap is in
   the rank's own terms, so it follows the order that the rank gives.
@@ -902,29 +910,26 @@ Why each part is as it is:
   ordinary waiter again, and could be passed again in the same way.
 - **`maxReservedPerCell` bounds the unused room.** When a cell already has
   that many reservations, a claim on it stops nothing. Without the bound,
-  many requests that each wait on a different blocked cell could reserve
-  all of
-  one shared cell between them, and block requests that can start.
+  many requests that each wait on a different blocked cell could reserve all
+  of one shared cell between them, and block requests that can start.
 
-**What bounds a reservation.** A request reserves only when it is first for its
-blocking cell B. So it waits for about one release of B, plus one for
-each request that arrives with a smaller rank while it waits. Under
-`fifo()` there are none. Under `priority()`, only requests that join
-within the aging time can have a smaller rank. A request that leaves
-(timeout, abort) ends its reservations too.
+**What bounds a reservation.** A request reserves only when it is first for
+its blocking cell B. So it waits for about one release of B, plus one for
+each request that arrives with a smaller rank while it waits. Under `fifo()`
+there are none. Under `priority()`, only requests that join within the aging
+time can have a smaller rank. A request that leaves (timeout, abort) ends
+its reservations too.
 
 **No deadlock.** A request reserves only cells that come before the cell it
 waits on, in the order of the capacity list. A deadlock needs a ring of
-requests, each of which waits on a capacity that the next one has
-reserved. Along
-such a ring the capacities would come later and later in the list, and a
-ring can't do that.
+requests, each of which waits on a capacity that the next one has reserved.
+Along such a ring the capacities would come later and later in the list, and
+a ring can't do that.
 
-**An example.** Cells A and B each allow one call, and the list is
-[A, B]. Ranks are join times in milliseconds, and `maxRankGap` is 100. R1
-needs A and B. Requests named S need A. Requests named T and U need B. At
-the start, A is free, B runs a call until 300, and U1 (rank -10) waits on
-B.
+**An example.** Cells A and B each allow one call, and the list is [A, B].
+Ranks are join times in milliseconds, and `maxRankGap` is 100. R1 needs A
+and B. Requests named S need A. Requests named T and U need B. At the start,
+A is free, B runs a call until 300, and U1 (rank -10) waits on B.
 
 | Time | Event | What the admitter does |
 | --- | --- | --- |
@@ -935,10 +940,9 @@ B.
 | 400 | S3 arrives. | S3 is 400 behind R1, which is more than 100. R1 reserves A. S3 waits on A. |
 | 500 | U1's call ends. | R1 can start: B has room, and R1 has a reservation on A. R1 starts. |
 
-The reservation lasts 100 ms. Without reservations, S3 would take A at
-400, B's room at
-500 would stand unused or go to the next request for B, and nothing would
-bound how often that repeats.
+The reservation lasts 100 ms. Without reservations, S3 would take A at 400,
+B's room at 500 would stand unused or go to the next request for B, and
+nothing would bound how often that repeats.
 
 **In the scan.** The reference implementation walks the waiting requests
 in rank order. For each request that can start:
@@ -948,20 +952,20 @@ in rank order. For each request that can start:
    `maxReservedPerCell` allows.
 2. If the request can still start, grant it.
 
-**In the index.** At most one request has claims because of a given
-blocked cell: the first request of the first line that waits on it. So
-the admitter keeps, for each cell, the ranks of the claims on it, and
-changes them only when the first line on a blocked cell changes. Before
-any take, on the fast path and in a serve, it compares the request's rank
-with the smallest claim on each cell: one comparison for each cell. Only
-when a claim stops the request does it do more work. A line whose first
-request has reservations waits on its blocking cell like any other line,
-and step 3 of a serve skips the cells that the request has reserved. `tryAcquire`
-returns `undefined` when a claim stops its request.
+**In the index.** At most one request has claims because of a given blocked
+cell: the first request of the first line that waits on it. So the admitter
+keeps, for each cell, the ranks of the claims on it, and changes them only
+when the first line on a blocked cell changes. Before any take, on the fast
+path and in a serve, it compares the request's rank with the smallest claim
+on each cell: one comparison for each cell. Only when a claim stops the
+request does it do more work. A line whose first request has reservations
+waits on its blocking cell like any other line, and step 3 of a serve skips
+the cells that the request has reserved. `tryAcquire` returns `undefined`
+when a claim stops its request.
 
 **How a cell is reserved.** `takeRoom` means that a call starts now. A
-reservation is room for a call that may never start, so it has its own method, the
-optional `Cell.reserveRoom`:
+reservation is room for a call that may never start, so it has its own
+method, the optional `Cell.reserveRoom`:
 
 - The admitter calls `reserveRoom` to take the room. The reserved room
   counts against the cell's room, as a running call does.
@@ -974,24 +978,23 @@ optional `Cell.reserveRoom`:
   to the requests that wait. This is the one undo in the design.
 - A request that has reservations and waits on B is in B's waiting count, as
   any request that waits on B is.
-- A cell without `reserveRoom` can't be reserved. If a request has a
-  claim on such a cell, it reserves nothing, and its claims stop no one. `concurrency` and
-  `adaptiveConcurrency` have the method. A remote bucket needs none when
-  it is last in the list.
+- A cell without `reserveRoom` can't be reserved. If a request has a claim
+  on such a cell, it reserves nothing, and its claims stop no one.
+  `concurrency` and `adaptiveConcurrency` have the method. A remote bucket
+  needs none when it is last in the list.
 
 This is a small form of today's `AllotmentReservation`, with `start` for
 `commit` and `release` for `cancel`. Today every acquire goes through a
-reservation. Here only a waiting request gets one: a request that starts
-at once is
-checked first and then taken, with nothing to cancel.
+reservation. Here only a waiting request gets one: a request that starts at
+once is checked first and then taken, with nothing to cancel.
 
 **The order of the list, with reservations.** A request reserves the earlier
 cells of the list while it waits on a later one. So put first the cells that
-cost least to leave unused, and last the ones that are shared most
-widely. A local limit comes before a remote bucket. Then a request
-reserves a local slot while it waits for a token, and never keeps a token
-while it waits for a slot. That keeps tokens from standing outside their bucket,
-where they would let the bucket refill behind them.
+cost least to leave unused, and last the ones that are shared most widely. A
+local limit comes before a remote bucket. Then a request reserves a local
+slot while it waits for a token, and never keeps a token while it waits for
+a slot. That keeps tokens from standing outside their bucket, where they
+would let the bucket refill behind them.
 
 **What remains.**
 
@@ -1001,8 +1004,8 @@ where they would let the bucket refill behind them.
   cell ends.
 - With a very large `agingMs`, a request of low priority is passed by
   design, for as long as requests of higher priority arrive.
-- Reservations leave room unused: up to `maxReservedPerCell` for each cell, for the
-  time that "What bounds a reservation" gives.
+- Reservations leave room unused: up to `maxReservedPerCell` for each cell,
+  for the time that "What bounds a reservation" gives.
 
 ### 3. Remote capacities: leases
 
@@ -1011,9 +1014,9 @@ locally:
 
 - The cell has room when it has a local token.
 - With no token, the cell is blocked. `hasRoom` starts nothing. The cell
-  starts a fetch, in the background, when its waiting
-  count leaves zero (`recordWaitingCountChange`). It fetches as many
-  tokens as the count says, in one round trip.
+  starts a fetch, in the background, when its waiting count leaves zero
+  (`recordWaitingCountChange`). It fetches as many tokens as the count says,
+  in one round trip.
 - When tokens arrive, the capacity signals. The admitter gives each token to
   the request that ranks first at that time. A request keeps a local slot
   during the round trip only when it has a reservation on it (problem
@@ -1065,8 +1068,8 @@ One cell per key. Its room comes back with time, so it does the work that
 (`adaptive-concurrency`):
 
 - **Cells:** one, or one per partition.
-- **`hasRoom`:** by today's rules: in-flight below
-  the limit, or the partition's guaranteed share and burst rules.
+- **`hasRoom`:** by today's rules: in-flight below the limit, or the
+  partition's guaranteed share and burst rules.
 - **`takeRoom`:** counts the call, and returns a permit with the start time,
   the in-flight count at the start, the operation name, and the partition.
 - **Release:** lowers in-flight, and gives the limit its sample: RTT, the
@@ -1094,8 +1097,8 @@ learn that nothing uses a cell (see open question 3).
 ### 5. `Limiter`
 
 `Limiter` stays as the main API of `adaptive-concurrency`. It is an
-admitter: `createAdmitter` with `adaptiveConcurrency`, any extra
-capacities, and a default wait policy that refuses at once:
+admitter: `createAdmitter` with `adaptiveConcurrency`, any extra capacities,
+and a default wait policy that refuses at once:
 `{ maxWaiting: { perLine: 0 } }`.
 
 - `LimitAllotment` is `CallPermit`. One type, with one name exported from
@@ -1155,8 +1158,8 @@ Not decided now, but none of these needs an interface change later:
   same context. A later `admitter.lineFor(context)` could return a handle
   that skips `cellOf`.
 
-A benchmark comes first (see the plan), so each of these can be judged with
-numbers.
+A benchmark comes before the core (plan step 2), so each of these can be
+judged with numbers.
 
 ## Changes to the scheduling abstractions
 
@@ -1168,12 +1171,11 @@ and are built first (plan step 1):
 
 1. **`CallPermit` releases return nothing, and take a weight.** The three
    methods stay: `releaseAndRecordSuccess(weight?)`,
-   `releaseAndRecordDropped(weight?)`, and `releaseAndIgnore()`. Today
-   they return a promise that is always settled, and take
-   `{ itemCount }`. The weight is a plain number, so a release needs no
-   object. The dispatcher passes its number of items as the weight. A
-   release must update its capacity before it returns, because the
-   handoff depends on it.
+   `releaseAndRecordDropped(weight?)`, and `releaseAndIgnore()`. Today they
+   return a promise that is always settled, and take `{ itemCount }`. The
+   weight is a plain number, so a release needs no object. The dispatcher
+   passes its number of items as the weight. A release must update its
+   capacity before it returns, because the handoff depends on it.
 2. **A narrower `tryAcquire` rule.** `tryAcquire` is the synchronous fast
    path: it returns a permit, or `undefined` to say "call `acquire`". PR
    #17 says it must return `undefined` whenever any request waits in the
@@ -1196,10 +1198,11 @@ and are built first (plan step 1):
    did not declare.
 
 **What is new**, next to `Admitter` and `CallPermit`, which stay as the
-seam (plan step 3):
+seam (plan steps 3, 5, 6, and 7):
 
-6. **`createAdmitter`, `MakeCapacity`, `Capacity`, `Cell`, the ranks, the
-   wait policy config, and reservations.**
+6. **`createAdmitter`, `MakeCapacity`, `Capacity`, `Cell`, `concurrency`,
+   `tokenBucket`, `leased`, the ranks, the wait policy config, and the
+   `reservations` option.**
 7. **`ConcurrencyLimit` is rebuilt on them, and keeps its public shape.**
    It stays a class that is an admitter, with `runningCount` and
    `waitingCount`. `waitingCount` comes from the admitter, which knows how
@@ -1242,9 +1245,9 @@ needs Node 26 too, and declares it.
 and `adaptive-concurrency` takes it as a peer dependency.
 
 - **`@zingage/scheduling`**: items, waiting sets, the dispatcher, sharing,
-  `Admitter`, `CallPermit`, `createAdmitter`, `Capacity`, `Cell`,
-  `concurrency`, `tokenBucket`, `leased`, the ranks, and the wait policy
-  config.
+  `Admitter`, `CallPermit`, `createAdmitter`, `MakeCapacity`, `Capacity`,
+  `Cell`, `concurrency`, `tokenBucket`, `leased`, the ranks, the wait
+  policy config, and the `reservations` option.
 - **`adaptive-concurrency`**: the limit algorithms, `adaptiveConcurrency`,
   `Limiter`, metrics, and the factories.
 - **`@adaptive-concurrency/redis`**: `RedisTokenBucket` and `redisBucket`.
@@ -1282,8 +1285,8 @@ same repo.
 - **A request that leaves a line** (abort, deadline): removed in constant
   time, and taken off the waiting count of the cell that it waited on.
 - **A request that leaves while it has reservations.** The admitter calls
-  `release` on each of them, and serves the cells that the
-  capacities then name.
+  `release` on each of them, and serves the cells that the capacities then
+  name.
 - **A context whose cells change.** `cellOf` runs once, when the request
   joins. A permit keeps its own state, so its release is unaffected.
 - **Many cells.** A line and its place on a cell are dropped when empty.
@@ -1351,8 +1354,9 @@ and starvation bugs.
 
 The model test comes with step 3. There its capacities are plain limits
 and a test capacity whose cells share room, several to a list. It grows
-with each later step: partitions with shares and bursting, time-based
-cells, and new ranks are added to its generators as they are built.
+with each later step: partitions with shares and bursting, the
+`reservations` option, time-based cells, and new ranks are added to its
+generators as they are built.
 
 Tests to bring forward:
 
@@ -1364,24 +1368,22 @@ Tests to bring forward:
 - every `BlockingBacklogRejection` test for timeout, abort, and expiry;
 - new: a second release of a permit changes nothing and is reported; the
   admitter's permit gives no way to reach a cell's permit;
-- new: a release goes to the partition that admitted the call even when
-  the resolver's answer changes; a bucket waiter is tried when its bucket
-  signals, and not on unrelated releases; a token bucket with a waiter gets room only
-  when it signals, even when its timer fires late; a request waits
-  through a slow or failed
-  fetch and is never refused by it; a capacity names, in one call, every
-  cell whose answer may have become earlier; partitions that burst into
-  the same slack are served in rank order; a line that needs two cells of
-  one permit is served once, after both are released;
+- new: a release goes to the partition that admitted the call even when the
+  resolver's answer changes; a bucket waiter is tried when its bucket
+  signals, and not on unrelated releases; a token bucket with a waiter gets
+  room only when it signals, even when its timer fires late; a request waits
+  through a slow or failed fetch and is never refused by it; a capacity
+  names, in one call, every cell that may have got room; partitions that
+  burst into the same slack are served in rank order; a line that needs two
+  cells of one permit is served once, after both are released;
 - new, for reservations: the example in "Reservations", step by step; a
   request that is not first for its blocking cell reserves nothing; a
   request that leaves releases its reservations, and the room goes to the
-  next request; a cell with `maxReservedPerCell` reservations takes no
-  more; a reserved cell's latency counts from `start`, and a reservation
-  that is released records no call; a
-  claim on a cell without `reserveRoom` stops no one; with two splits that cross, no request is
-  passed by a request more than `maxRankGap` behind it once it is first
-  for its blocking cell.
+  next request; a cell with `maxReservedPerCell` reservations takes no more;
+  a reserved cell's latency counts from `start`, and a reservation that is
+  released records no call; a claim on a cell without `reserveRoom` stops no
+  one; with two splits that cross, no request is passed by a request more
+  than `maxRankGap` behind it once it is first for its blocking cell.
 
 ## Design history
 
@@ -1392,7 +1394,8 @@ Earlier drafts had these parts. All were dropped:
   and one reserve in flight per line, which admits queued requests one
   round trip at a time. Leases replace it.
 - **Reservations with `commit` and `cancel`.** Needed only so that a later,
-  async, check could undo an earlier one.
+  async, check could undo an earlier one. The reservations of this design
+  are only for waiting requests: see "Reservations".
 - **`all()` and `when()`.** Replaced by the list of capacities, and a
   `cellOf` that may return `undefined`.
 - **Cell states in the admitter**, and a "denied since my last report" flag
@@ -1414,12 +1417,13 @@ Earlier drafts had these parts. All were dropped:
 - **A single `tryTake`.** See "Why not one `tryTake`" in section 1.
 - **A set of eligible lines across all cells.** A line now waits on one
   cell.
-- **No reservations in the admitter.** Earlier drafts accepted that a request for several
-  contended cells could be passed without a bound.
-- **Other rules for when a reservation starts:** after a number of passes, after
-  a time, at the first pass, and a rank gap that is checked only in a
+- **No reservations in the admitter.** Earlier drafts accepted that a
+  request for several contended cells could be passed without a bound.
+- **Other rules for when a reservation starts:** after a number of passes,
+  after a time, at the first pass, and a rank gap that is checked only in a
   serve. The last one misses a request that takes room on the fast path.
-- **A time limit on a reservation.** See "A reservation never ends early" in "Reservations".
+- **A time limit on a reservation.** See "A reservation never ends early" in
+  "Reservations".
 - **A ranking policy with four hooks.** A rank is now a number.
 - **A wait policy function**, `waitPolicy(context, info)`, with built-in
   `backlog`, `refuseAtOnce`, `delayedRefuse`, and `waitForever`. One
@@ -1432,11 +1436,11 @@ Earlier drafts had these parts. All were dropped:
 ## Open questions
 
 1. **Leases.** How long an unused token stays before it is given back. How
-   long the bucket fails open, and how it tries again. With reservations, and
-   the bucket after the limit in the list, a token that no waiting
-   request can use may be given back at once. Is there a reason to keep
-   it longer? Whether the Redis bucket should get an option to fetch
-   ahead (see "Remote capacities: leases").
+   long the bucket fails open, and how it tries again. With reservations,
+   and the bucket after the limit in the list, a token that no waiting
+   request can use may be given back at once. Is there a reason to keep it
+   longer? Whether the Redis bucket should get an option to fetch ahead (see
+   "Remote capacities: leases").
 2. **The Redis script.** Granting up to `n` tokens changes the script that
    running processes share. Is a rolling deploy with both scripts safe? Not
    checked yet.
@@ -1452,10 +1456,11 @@ Earlier drafts had these parts. All were dropped:
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
    `CallPermit.bound?(itemCount)`. Wait for a consumer?
-5. **Reservations: the defaults.** What `maxRankGap` and `maxReservedPerCell` should
-   a `Limiter` have, and should a `Limiter` make reservations unless the caller
-   turns them off? The crossing-splits benchmark should answer this.
-   Should `maxReservedPerCell` be a number, or a share of the cell's limit?
-6. **Reservations: the order of two local cells.** "Put first the cell that
-   costs least to leave unused" is clear for a limit and a bucket. It is
+5. **Reservations: the defaults.** What `maxRankGap` and
+   `maxReservedPerCell` should a `Limiter` have, and should a `Limiter` make
+   reservations unless the caller turns them off? The crossing-splits
+   benchmark should answer this. Should `maxReservedPerCell` be a number, or
+   a share of the cell's limit?
+6. **Reservations: the order of two local cells.** "Put first the cells that
+   cost least to leave unused" is clear for a limit and a bucket. It is
    not clear for two concurrency limits.
