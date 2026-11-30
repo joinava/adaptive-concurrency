@@ -509,13 +509,29 @@ the two don't compete.
 #### Serving cells
 
 To serve cells is to give their room to the lines that wait on them, in
-rank order. The admitter serves:
+rank order.
 
-- every cell that a signal names, together;
-- one cell, when its timer fires;
-- one cell, when a request joins a line that waits on it.
+**One set of cells to serve.** The admitter keeps a set of cells to serve.
+Three things add to it, and do nothing else:
 
-The steps:
+- a signal adds every cell that it names;
+- a timer adds its cell;
+- a request that joins a line adds the cell that the line waits on.
+
+The admitter serves the whole set once, at the end of its outermost entry:
+a release, a signal from outside a release, a timer, or an arrival. So
+the cells of one event are always served together, however many signals
+the event causes:
+
+- A permit for several cells releases every cell's permit first. Each
+  release may signal. The cells are served once, after the last release.
+  Otherwise a line that needs two of those cells would be served after
+  the first release, find the second cell still blocked, and might be
+  passed.
+- A signal that arrives during a serve adds its cells to the set that is
+  being served.
+
+The steps of a serve:
 
 1. **Pick a line.** Among the lines that wait on the cells being served,
    take the line whose first request has the smallest rank. If no line
@@ -563,9 +579,8 @@ capacity calls its listener, and the admitter serves the cells, all before
 the release returns. No new request can run in between. PR #17's
 `ConcurrencyLimit` already grants inside its release.
 
-**Re-entrancy.** A grant resolves a promise, so the caller's code runs
-later. A signal that arrives while the admitter serves only adds its cells
-to the ones being served.
+A grant resolves a promise, so the caller's code runs later, and not
+inside the serve.
 
 #### Permits and release
 
@@ -598,11 +613,8 @@ that gives them out. A TypeScript `private` field is not enough, because
 it is still there at run time. Otherwise a caller could release a cell's
 permit directly, and go around the guard.
 
-**A permit for several cells is released as one event.** The admitter
-releases every cell's permit, collects the cells that the capacities name,
-and serves them together once. Otherwise a line that needs two of those
-cells would be served after the first release, find the second cell still
-blocked, and might be passed.
+A permit for several cells is released as one event: see "One set of
+cells to serve".
 
 #### A worked example
 
@@ -996,24 +1008,22 @@ and starvation bugs.
    and with a queue, for a plain limit, partitions, and a fake remote
    bucket. Record today's numbers.
 2. **The core** in `@zingage/scheduling`: `Capacity`, `Cell`,
-   `createAdmitter`, `concurrency`, `fifo`, waiting with no limit, and the
-   narrower `tryAcquire` rule. Rebuild `ConcurrencyLimit`. Test the
+   `createAdmitter`, `concurrency`, `fifo`, the `waitPolicy` config's
+   `maxWaiting` and `timeoutMs`, and the narrower `tryAcquire` rule. Rebuild `ConcurrencyLimit`. Test the
    admitter against a model, as PR #17 does (see "The model-based test"
    below).
 3. **Adaptive capacity.** `adaptiveConcurrency` with partitions, and
    `Limiter` on `createAdmitter`. Bring the tests forward.
 4. **Time and leases.** `tokenBucket`, cell timers, `leased`, and
    `redisBucket` with the changed script.
-5. **Policies.** `lifo`, `priority`, the rest of the `waitPolicy` config
-   (`maxWaiting`, `timeoutMs`, `delayedRefusals`), and `keyed`.
+5. **Policies.** `lifo`, `priority`, `delayedRefusals`, and `keyed`.
 6. **Cleanup.** Remove `fromAcquireStrategy` after one release.
 
 **The model-based test.** The model is the reference implementation from
 "The rule". It shares no code with the admitter's lines and timers.
 
-- **Inputs.** A property test generates the capacities (plain limits,
-  partitions with shares and bursting, several capacities in one list),
-  the rank, and a sequence of events: a request arrives with a context, a
+- **Inputs.** A property test generates the capacities, the rank, the
+  wait policy, and a sequence of events: a request arrives with a context, a
   permit is released, a limit goes up or down, a request is aborted.
 - **Check.** The same events go to the model and to the admitter. After
   each event, both must have granted the same requests in the same order,
@@ -1026,8 +1036,10 @@ and starvation bugs.
   blocked, grants from one cell are in rank order, and no request that can
   start still waits once every due timer has fired.
 
-The model test comes with step 2, and grows with each later step: new
-capacities and ranks are added to its generators.
+The model test comes with step 2. There its capacities are plain limits
+and a test capacity whose cells share room, several to a list. It grows
+with each later step: partitions with shares and bursting, time-based
+cells, and new ranks are added to its generators as they are built.
 
 Tests to bring forward:
 
