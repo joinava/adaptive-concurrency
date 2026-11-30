@@ -588,10 +588,14 @@ The built-in ranks:
 - **`fifo()`** (the default): the sequence number.
 - **`lifo()`**: the sequence number, negated.
 - **`priority({ priorityOf, agingMs })`**: the join time, minus
-  `priority × agingMs`. A higher priority goes first, and a request that
-  has waited `agingMs` longer passes a request one level above it. So low
-  priority work is never starved forever. A very large `agingMs` gives
-  strict priority.
+  `priority × agingMs`. So each level of priority is worth a head start
+  of `agingMs`. A request goes before a request one level below it,
+  unless that one joined more than `agingMs` earlier. A request that has
+  waited longer than its gap in levels times `agingMs` can no longer be
+  passed by a new arrival, so low priority work is never starved forever.
+  The rank is fixed when the request joins, and nothing is sorted again.
+  `agingMs` must be finite. The larger it is, the closer the order is to
+  strict priority, where a higher level always goes first.
 - **`weightedFair({ flowOf, weightOf })`**: a virtual finish time, as in
   start-time fair queueing. Each flow, for example a tenant, gets grants in
   proportion to its weight. This rank keeps a little state, so a rank may
