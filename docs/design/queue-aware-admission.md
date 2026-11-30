@@ -255,8 +255,8 @@ permit is made and thrown away, A's give-back signals a change, so the
 admitter serves A again for nothing, and A's metrics see a call that never
 ran. `PartitionedStrategy` has reservations today for this reason.
 
-The admitter also needs the answer with no take: for the timer, for
-the wait policy, and to choose the cell that a line waits on. So
+The admitter also needs the answer with no take: for the timer, and to
+choose the cell that a line waits on. So
 `blockedUntil` would stay, and `tryTake` would be a second way to ask.
 
 **`take` returns a permit**, the same type that the admitter grants. Only
