@@ -61,6 +61,8 @@ admitter:
 - **No starvation by new requests.** Capacity freed by a release or a limit
   increase goes to a waiting request that can use it. A new request never
   takes it first.
+- **No passing without a bound.** A request that needs several capacities
+  is not passed again and again by requests that need fewer of them.
 - **Many scheduling policies.** Priority between partitions or tenants,
   guaranteed shares with bursting, and backlog limits and timeouts.
 - **Batching.** The admitter works with the dispatcher's late binding: work
@@ -80,8 +82,8 @@ admitter:
 - **"OR" composition between capacities.** A partition's "guaranteed share,
   or global slack" rule is an OR, but it stays inside one capacity, which
   knows which side to charge.
-- **Freedom from starvation for requests that need several contended
-  cells.** See "Known limit".
+- **Holds by default.** A request that needs several contended cells can
+  wait until its timeout unless the `holds` option is set. See "Holds".
 
 ## Problems this design fixes
 
@@ -132,6 +134,7 @@ In combining the scheduling prototype with today's `Limiter`:
 | line | The requests in one admitter that have the same cells. | |
 | rank | A request's number in the order. Smallest first. | priority and enqueue direction |
 | refusal | A final "no" for a request. From PR #17. | "allotment unavailable" |
+| hold | A waiting request holds a cell when the admitter has taken the cell for it, and its call has not started. See "Holds". | |
 | waiting count | For one cell: the number of calls for which some user of the cell is about to `take`, or would if the cell were not blocked. | `waitingCount()` |
 
 A cell that has no room is *blocked*. That is "not now", never a refusal.
@@ -194,8 +197,16 @@ type Cell<Context> = {
    *
    * The caller must release the returned permit exactly once. The cell
    * may rely on that, and need not guard against a second release.
+   *
+   * The call starts at `now`, unless the admitter took the cell to hold
+   * it. Then the admitter calls the permit's `recordStarted` when the
+   * call starts. A cell that measures a call's latency needs that
+   * method. See "Holds".
    */
-  take(context: Context, now: number): CallPermit;
+  take(
+    context: Context,
+    now: number,
+  ): CallPermit & { recordStarted?(now: number): void };
 
   /**
    * Optional. Tells the cell that its waiting count went up or down by
@@ -255,7 +266,8 @@ when its room comes back can set its own timer and signal.
 and calls `take` on each only when all of them have room. It does both in
 one synchronous step, so no other code runs in between and no answer can
 change. So there is no reservation to commit or cancel, and nothing to
-undo.
+undo. The one exception is a hold, which the `holds` option adds (see
+"Holds").
 
 **Why not one `tryTake` that returns a permit or nothing.** With one cell,
 that would be simpler. With several cells it is worse. When `tryTake`
@@ -359,6 +371,7 @@ const admitter = createAdmitter<Ctx>({
   capacities: [adaptiveConcurrency({ limit, partitions }), redisBucket({ bucket, keyOf })],
   rank: priority({ priorityOf: (c) => c.priority, agingMs: 2_000 }),
   waitPolicy: { maxWaiting: { perLine: 1_000 }, timeoutMs: 5_000 },
+  holds: { maxRankGap: 1_000 },
   now: performance.now,
 });
 ```
@@ -406,7 +419,9 @@ The goals follow from the rule:
   waiting request can start, and the new request takes nothing that a
   waiting request could have used.
 - **Room is never left unused** for a request that can't start yet. The
-  known limit below is the cost of this.
+  cost is that a request that needs several cells can be passed again
+  and again. The `holds` option bounds that, and gives up a little of
+  this point to do it. See "Holds".
 
 **The reference implementation is a scan.** Keep every waiting request in
 one list, in rank order. On each change, walk the list from the front, and
@@ -414,6 +429,12 @@ grant each request whose cells all have room. That is O(n) per change,
 which is problem 3, so the admitter doesn't work this way. But it is a
 dozen lines, it is the rule as written, and the tests use it as the oracle
 (see the plan).
+
+**With the `holds` option, the rule has a second part.** Before a request
+takes a cell's room, a request far enough ahead of it that needs the same
+cell may take the cell and hold it. "Holds" gives that part, and the
+scan's form of it. The subsections before "Holds" describe the admitter
+without the option.
 
 #### Following the rule without a scan: lines
 
@@ -429,7 +450,8 @@ The admitter subscribes to each of its capacities once, with
 `onCellsChanged`.
 
 **A line waits on one cell at a time, and holds nothing while it waits.**
-This is an index, and not part of the rule. A line with a blocked cell
+(With the `holds` option, its first request may hold cells that come
+before the one it waits on.) This is an index, and not part of the rule. A line with a blocked cell
 can't start, whatever its other cells answer. So the admitter files the
 line under one cell that blocks it, and does not look at the line again
 until that cell changes. The list of capacities is checked in order, and
@@ -440,7 +462,9 @@ often first, so that a line rarely has to move. The order also decides
 which cell hears of a request, because a request counts only in the
 waiting count of the cell that blocks it. So a remote bucket that comes
 after a limit does not hear of a request while the limit blocks it, and
-starts to fetch only when the request reaches it.
+starts to fetch only when the request reaches it. With the `holds`
+option, the order also decides what a request may hold: see "The order of
+the list, with holds".
 
 For the index to give the rule's answer, the admitter keeps this true at
 all times:
@@ -550,6 +574,7 @@ Why each step is as it is:
 - **Step 3 moves a line that can't start**, so that the next line can use
   the room. This is what prevents head-of-line blocking. The moved line
   takes nothing with it, so there is nothing to undo, and no deadlock.
+  (For a line whose first request holds cells, see "Holds".)
 - **The loop ends.** Each pass grants a permit, moves a line to a blocked
   cell, or stops serving a cell. A blocked cell can't get room back during
   the serve, because a serve only takes room, and a `take` never gives a
@@ -578,7 +603,7 @@ There are two permits for each call, of the same type:
   release room that was never taken. Both `onAllotmentReleased` methods
   go away (problem 6).
 - **The admitter's permit** is the one the caller gets. The admitter
-  always grants its own permit, whatever the number of cells, and holds
+  always grants its own permit, whatever the number of cells, and keeps
   the cell permits.
 
 **A second release.** The rule differs between the two permits:
@@ -605,7 +630,8 @@ cells to serve".
 #### A worked example
 
 Cells A and B each allow one call. Line X's requests draw from A and B.
-Line Y's requests draw from A only. A is free, and B is full.
+Line Y's requests draw from A only. A is free, and B is full. The
+admitter has no `holds` option.
 
 | Event | What the admitter does | After |
 | --- | --- | --- |
@@ -617,23 +643,26 @@ Line Y's requests draw from A only. A is free, and B is full.
 
 If B had filled again before the last row, step 3 would move X back to B,
 and the next pass would grant request 3. So request 1 can be passed more
-than once. That is the known limit below.
+than once, and nothing bounds it. The `holds` option does: see "Holds".
 
 **Why request 2 may pass request 1.** The other choice is to make new
 requests for A wait behind X while X waits on B. Then A's room stays unused
 for as long as B is full, which is head-of-line blocking. The rule never
-leaves room unused for a request that can't start.
+leaves room unused for a request that can't start. With `holds`, request 2
+may still pass request 1 here, as long as request 1 is not first for B,
+or request 2 is at most `maxRankGap` behind it.
 
 #### Rank
 
 `rank(context, info)` returns a number when the request joins. The smallest
 number goes first, inside a line and between the lines of a cell. `info`
-has the clock time and a sequence number.
+has the clock time and a sequence number. Every built-in rank is in
+milliseconds, so a difference of two ranks is a time.
 
 The built-in ranks:
 
-- **`fifo()`** (the default): the sequence number.
-- **`lifo()`**: the sequence number, negated.
+- **`fifo()`** (the default): the join time.
+- **`lifo()`**: the join time, negated.
 - **`priority({ priorityOf, agingMs })`**: the join time, minus
   `priority × agingMs`. So each level of priority is worth a head start
   of `agingMs`. A request goes before a request one level below it,
@@ -757,47 +786,168 @@ items that only just arrived. Behind a dispatcher, leave `timeoutMs` out,
 and give each item its own deadline through `submit`'s `signal`. Timeouts
 in the wait policy are for direct callers.
 
-#### Known limit: requests that need several contended cells
+#### Holds: requests that need several contended cells
 
-A request that needs cells A and B starts only when both have room in the
-same step, and it holds neither while it waits. So it can wait until its
-timeout when two things stay true together:
+**The problem.** A request that needs cells A and B starts only when both
+have room in the same step. Without holds, it keeps neither while it
+waits. So it can wait until its timeout when two things stay true
+together: requests that don't need B keep A full, and requests that don't
+need A take B's room as it appears.
 
-- requests that don't need B keep A full, and
-- requests that don't need A take B's room as it appears.
+This hits two splits that cross. Take a limit with a partition per
+priority, and a bucket per site, which is what the monorepo's EMR clients
+use. A bulk request for site `s` needs the bulk partition and the bucket
+of `s`. Other sites keep the bulk partition full. Interactive requests for
+`s` take the bucket's tokens as they arrive. The bulk requests for `s`
+are passed again and again, while every other request flows.
 
-**Not affected:**
+Batch schedulers have the same problem, with jobs that need many nodes.
+Their fix is called *backfilling with reservations*: the job at the head
+of the queue gets a reservation, and other jobs may go first only when
+they don't delay it. Holds are that fix, without run times.
 
-- Lines with the same cells. They are served in rank order.
-- A request whose second cell is used only by its own line, for example
-  one shared limit plus a bucket per tenant, when every request of a
-  tenant draws from the same cells. A token that arrives while the line
-  waits on the limit stays for that line, as long as it is not given back
-  first (see open question 1).
+**The option.**
 
-**Affected: two splits that cross.** Take a limit with a partition per
-priority, and a bucket per site. A bulk request for site `s` needs the
-bulk partition and the bucket of `s`. While other sites keep the bulk
-partition full, the line waits on the partition. Meanwhile interactive
-requests for `s` wait on the bucket, and are served the moment its tokens
-arrive. When the partition frees, the bucket is empty, so the line moves
-to the bucket, and the partition's room goes to another site. The bulk
-requests for `s` are passed again and again, and time out, while every
-other request flows.
+```ts
+holds?: {
+  /** How far ahead, in rank, a request must be to stop another. */
+  maxRankGap: number;
+  /** How much of one cell may be held at once. Default: 1. */
+  maxHeldPerCell?: number;
+};
+```
 
-Today's limiter has no guarantee here either. But it is retried on each
-release, takes its partition slot first, and then asks Redis, so it gets
-a token whenever one is there at that moment. This design hands tokens to
-the requests that wait on the bucket as soon as they arrive, so the
-crossing request does worse than it does today.
+Without the option, no request holds, and the problem stays.
 
-**A possible fix: hold room in list order.** A request that has been
-passed too often takes the room of its earlier cells, in the order of the
-capacity list, and keeps it while it waits for the later ones. A fixed
-order means no deadlock. The costs: held room is unused for a while, which
-gives up "room is never left unused", and a request that leaves while it
-holds room must give it back, which is the undo that "check, then take"
-removes. This design does not include it. See open question 5.
+**Words.**
+
+- A waiting request *holds* a cell when the admitter has taken the cell
+  for it, and its call has not started.
+- A request *can start* when each of its cells has room, or is held by
+  it.
+- The *blocking cell* of a request that can't start is its first cell, in
+  the order of the capacity list, that is blocked and that it does not
+  hold.
+- A request is *first for* a cell when the cell is its blocking cell, and
+  no waiting request with the same blocking cell has a smaller rank.
+- A request that is first for its blocking cell has a *claim* on each of
+  its cells that comes before the blocking cell, and that it does not
+  hold.
+
+**The rule for holds.**
+
+> A request may take a cell's room only if no claim on that cell belongs
+> to a request that is more than `maxRankGap` ahead of it in rank. When
+> there is such a claim, its owner first takes every cell that it has a
+> claim on, and holds them. A hold ends only when its request starts or
+> leaves.
+
+Then the first request takes the room that is left, if any.
+
+Why each part is as it is:
+
+- **Only a request that is first for its blocking cell may hold.** A
+  request with others ahead of it for B could not use A yet. If it held
+  A, A would stand unused for as long as those others take. So a pass by
+  a request that needs A is harmless until the request is next for B.
+- **`maxRankGap` says which passes are allowed.** A request a little
+  behind may still go first. A request far behind may not. The gap is in
+  the rank's own terms, so it follows the order that the rank gives.
+  Under `lifo()` a new request has the smallest rank, so no claim ever
+  stops it, which is what `lifo()` asks for.
+- **The check is made on every take**, on the fast path too. A request
+  that arrives when A has room would otherwise take it with no look at
+  the requests that wait on B.
+- **A hold never ends early.** If it did, its request would be an
+  ordinary waiter again, and could be passed again in the same way.
+- **`maxHeldPerCell` bounds the unused room.** When a cell already has
+  that many holds, a claim on it stops nothing. Without the bound, many
+  requests that each wait on a different blocked cell could hold all of
+  one shared cell between them, and block requests that can start.
+
+**What bounds a hold.** A request holds only when it is first for its
+blocking cell B. So it waits for about one release of B, plus one for
+each request that arrives with a smaller rank while it holds. Under
+`fifo()` there are none. Under `priority()`, only requests that join
+within the aging time can have a smaller rank. A request that leaves
+(timeout, abort) ends its hold too.
+
+**No deadlock.** A request holds only cells that come before the cell it
+waits on, in the order of the capacity list. A deadlock needs a ring of
+requests, each of which waits on a capacity that the next one holds. Along
+such a ring the capacities would come later and later in the list, and a
+ring can't do that.
+
+**An example.** Cells A and B each allow one call, and the list is
+[A, B]. Ranks are join times in milliseconds, and `maxRankGap` is 100. R1
+needs A and B. Requests named S need A. Requests named T and U need B. At
+the start, A is free, B runs a call until 300, and U1 (rank -10) waits on
+B.
+
+| Time | Event | What the admitter does |
+| --- | --- | --- |
+| 0 | R1 arrives. | A has room, and B is blocked. R1 waits on B. |
+| 200 | S2 arrives. | U1 is ahead of R1 for B, so R1 has no claim on A. S2 takes A. |
+| 300 | B's call ends. | U1 starts on B. Now R1 is first for B, and has a claim on A. |
+| 350 | S2's call ends. | A is free. No line waits on A. |
+| 400 | S3 arrives. | S3 is 400 behind R1, which is more than 100. R1 takes A and holds it. S3 waits on A. |
+| 500 | U1's call ends. | R1 can start: B has room, and R1 holds A. R1 starts. |
+
+The hold lasts 100 ms. Without holds, S3 would take A at 400, B's room at
+500 would stand unused or go to the next request for B, and nothing would
+bound how often that repeats.
+
+**In the scan.** The reference implementation walks the waiting requests
+in rank order. For each request that can start:
+
+1. For each cell that the request would take, find the claims that stop
+   it. The owner of each takes the cells it has a claim on, while
+   `maxHeldPerCell` allows.
+2. If the request can still start, grant it.
+
+**In the index.** At most one request has claims because of a given
+blocked cell: the first request of the first line that waits on it. So
+the admitter keeps, for each cell, the ranks of the claims on it, and
+changes them only when the first line on a blocked cell changes. Before
+any take, on the fast path and in a serve, it compares the request's rank
+with the smallest claim on each cell: one comparison for each cell. Only
+when a claim stops the request does it do more work. A line whose first
+request holds cells waits on its blocking cell like any other line, and
+step 3 of a serve skips the cells that the request holds. `tryAcquire`
+returns `undefined` when a claim stops its request.
+
+**The cell's permit while it is held.**
+
+- The admitter takes the cell with `take`, as for a call, and keeps the
+  permit.
+- When the request starts, the admitter calls the permit's
+  `recordStarted`, so that a cell that measures latency counts from the
+  start of the call, and not from the start of the hold.
+- When the request leaves, the admitter gives the room back with
+  `releaseAndIgnore`. That signals, so the room goes to the requests that
+  wait. This is the one undo in the design.
+- A held cell counts as in flight in its capacity.
+- A request that holds cells and waits on B is in B's waiting count, as
+  any request that waits on B is.
+
+**The order of the list, with holds.** A request holds the earlier cells
+of the list while it waits on a later one. So put first the cells that
+cost least to leave unused, and last the ones that are shared most
+widely. A local limit comes before a remote bucket. Then a request holds
+a local slot while it waits for a token, and never holds a token while it
+waits for a slot. That keeps tokens from standing outside their bucket,
+where they would let the bucket refill behind them.
+
+**What remains.**
+
+- Without the option, the problem stays as described.
+- A claim on a cell that already has `maxHeldPerCell` holds stops
+  nothing, so a request can still be passed until a hold on that cell
+  ends.
+- With a very large `agingMs`, a request of low priority is passed by
+  design, for as long as requests of higher priority arrive.
+- Holds leave room unused: up to `maxHeldPerCell` for each cell, for the
+  time that "What bounds a hold" gives.
 
 ### 3. Remote capacities: leases
 
@@ -927,6 +1077,12 @@ Not decided now, but none of these needs an interface change later:
 - **Rank structures.** A rank is a number, so a line can be a list, a heap,
   or buckets, by policy.
 - **Ranks with state**, such as weighted fairness. See "Rank".
+- **Passing by expected time.** A capacity that knows how long its calls
+  take, and when a blocked cell expects room, could let a request pass a
+  claim when the request should end before the claim's owner can start.
+  That is what batch schedulers do with run times. It would be two
+  optional methods on a cell, and one more condition in the check before
+  a take.
 - **Resolve a context once.** A dispatcher asks again and again for the
   same context. A later `admitter.lineFor(context)` could return a handle
   that skips `cellOf`.
@@ -1007,6 +1163,9 @@ same repo.
   error, and keeps serving, so one fault doesn't stall a line.
 - **A request that leaves a line** (abort, deadline): removed in constant
   time, and taken off the waiting count of the cell that it waited on.
+- **A request that leaves while it holds cells.** The admitter gives each
+  held cell back with `releaseAndIgnore`, and serves the cells that the
+  capacities then name.
 - **A context whose cells change.** `cellOf` runs once, when the request
   joins. A permit keeps its own state, so its release is unaffected.
 - **Many cells.** A line and its place on a cell are dropped when empty.
@@ -1037,7 +1196,9 @@ and starvation bugs.
 
 1. **Benchmarks.** In both repos: acquire and release with free capacity,
    and with a queue, for a plain limit, partitions, and a fake remote
-   bucket. Record today's numbers.
+   bucket. Also one case for two splits that cross, under load: how long
+   the crossing requests wait, and how many time out. Record today's
+   numbers.
 2. **The core** in `@zingage/scheduling`: `Capacity`, `Cell`,
    `createAdmitter`, `concurrency`, `fifo`, the `waitPolicy` config's
    `maxWaiting` and `timeoutMs`, and the narrower `tryAcquire` rule.
@@ -1045,9 +1206,12 @@ and starvation bugs.
    #17 does (see "The model-based test" below).
 3. **Adaptive capacity.** `adaptiveConcurrency` with partitions, and
    `Limiter` on `createAdmitter`. Bring the tests forward.
-4. **Time and leases.** `tokenBucket`, `leased`, and
+4. **Holds.** The `holds` option, in the admitter and in the model. Run
+   the crossing-splits benchmark with and without it, and choose the
+   defaults from the numbers.
+5. **Time and leases.** `tokenBucket`, `leased`, and
    `redisBucket` with the changed script.
-5. **Policies.** `lifo`, `priority`, and `delayedRefusals`.
+6. **Policies.** `lifo`, `priority`, and `delayedRefusals`.
 
 **The model-based test.** The model is the reference implementation from
 "The rule". It shares no code with the admitter's lines.
@@ -1079,14 +1243,21 @@ Tests to bring forward:
 - new: a second release of a permit changes nothing and is reported; the
   admitter's permit gives no way to reach a cell's permit;
 - new: a release goes to the partition that admitted the call even when
-  the resolver's answer changes; a bucket waiter is tried when its bucket signals, and
-  not on unrelated releases; a token bucket with a waiter gets room only
+  the resolver's answer changes; a bucket waiter is tried when its bucket
+  signals, and not on unrelated releases; a token bucket with a waiter gets room only
   when it signals, even when its timer fires late; a request waits
   through a slow or failed
   fetch and is never refused by it; a capacity names, in one call, every
   cell whose answer may have become earlier; partitions that burst into
   the same slack are served in rank order; a line that needs two cells of
-  one permit is served once, after both are released.
+  one permit is served once, after both are released;
+- new, for holds: the example in "Holds", step by step; a request that is
+  not first for its blocking cell does not hold; a request that leaves
+  gives its held cells back, and the room goes to the next request; a
+  cell with `maxHeldPerCell` holds takes no more; a held cell's latency
+  counts from `recordStarted`; with two splits that cross, no request is
+  passed by a request more than `maxRankGap` behind it once it is first
+  for its blocking cell.
 
 ## Design history
 
@@ -1116,6 +1287,12 @@ Earlier drafts had these parts. All were dropped:
 - **A single `tryTake`.** See "Why not one `tryTake`" in section 1.
 - **A set of eligible lines across all cells.** A line now waits on one
   cell.
+- **No holds.** Earlier drafts accepted that a request for several
+  contended cells could be passed without a bound.
+- **Other rules for when a hold starts:** after a number of passes, after
+  a time, at the first pass, and a rank gap that is checked only in a
+  serve. The last one misses a request that takes room on the fast path.
+- **A time limit on a hold.** See "A hold never ends early" in "Holds".
 - **A ranking policy with four hooks.** A rank is now a number.
 - **A wait policy function**, `waitPolicy(context, info)`, with built-in
   `backlog`, `refuseAtOnce`, `delayedRefuse`, and `waitForever`. One
@@ -1128,13 +1305,11 @@ Earlier drafts had these parts. All were dropped:
 ## Open questions
 
 1. **Leases.** How long an unused token stays before it is given back. How
-   long the bucket fails open, and how it tries again. A token must not be
-   given back while a line that needs the cell still waits on another
-   cell, or that line can be passed each time it comes back. The waiting
-   count can't tell the cell this, which is the same gap as in question
-   3. Whether the Redis
-   bucket should get an option to fetch ahead (see "Remote capacities:
-   leases").
+   long the bucket fails open, and how it tries again. With holds, and
+   the bucket after the limit in the list, a token that no waiting
+   request can use may be given back at once. Is there a reason to keep
+   it longer? Whether the Redis bucket should get an option to fetch
+   ahead (see "Remote capacities: leases").
 2. **The Redis script.** Granting up to `n` tokens changes the script that
    running processes share. Is a rolling deploy with both scripts safe? Not
    checked yet.
@@ -1150,10 +1325,10 @@ Earlier drafts had these parts. All were dropped:
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
    `CallPermit.bound?(itemCount)`. Wait for a consumer?
-5. **Requests that are passed again and again.** The known limit hits two
-   splits that cross, such as a partition per priority and a bucket per
-   site, which the monorepo uses. Is a timeout for the crossing requests
-   acceptable there? If not, design "hold room in list order" (see "Known
-   limit"), and decide when a request starts to hold: after a number of
-   passes, or after a time. Measure it first, with a benchmark case for
-   crossing splits under load.
+5. **Holds: the defaults.** What `maxRankGap` and `maxHeldPerCell` should
+   a `Limiter` have, and should a `Limiter` have holds unless the caller
+   turns them off? The crossing-splits benchmark should answer this.
+   Should `maxHeldPerCell` be a number, or a share of the cell's limit?
+6. **Holds: the order of two local cells.** "Put first the cell that
+   costs least to leave unused" is clear for a limit and a bucket. It is
+   not clear for two concurrency limits.
