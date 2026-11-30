@@ -418,8 +418,51 @@ const admitter = createAdmitter<Ctx>({
 });
 ```
 
-`createAdmitter` returns PR #17's `Admitter`: `tryAcquire(context)` and
-`acquire(context, signal)`.
+`createAdmitter` returns PR #17's `Admitter`. This is the whole of what a
+caller of an admitter sees. The shapes are PR #17's, with the changes that
+"Changes to the scheduling abstractions" lists:
+
+```ts
+type Admitter<Context> = {
+  /**
+   * Gives a permit at once, or returns `undefined` when the request can't
+   * start now, or may not pass a request that waits. Then the caller
+   * calls `acquire`. It makes no promise, so it is the fast path.
+   */
+  tryAcquire(context: Context): CallPermit | undefined;
+
+  /**
+   * Resolves with a permit when a call of `context` may start, or with a
+   * refusal from the wait policy. When `signal` aborts first, the request
+   * leaves, and the promise rejects with the signal's reason.
+   */
+  acquire(context: Context, signal: AbortSignal): Promise<AdmissionResult>;
+};
+
+type AdmissionResult =
+  | { readonly ok: true; readonly value: CallPermit }
+  | { readonly ok: false; readonly error: Error };
+
+/**
+ * The right to run one call. The call has started when the caller gets
+ * it. The caller calls exactly one method, once, when the call ends. The
+ * methods never throw. A second call does nothing, and is reported.
+ */
+type CallPermit = {
+  /** The call completed. Its latency is a sample of normal load. */
+  releaseAndRecordSuccess(weight?: number): void;
+  /** The call failed in a way that signals overload. */
+  releaseAndRecordDropped(weight?: number): void;
+  /** The call's latency says nothing about load, or no call ran. */
+  releaseAndIgnore(): void;
+};
+```
+
+`weight` is the amount of work in the call, for example its number of
+items. A `Limiter` is an `Admitter`, and its `LimitAllotment` is
+`CallPermit` (see section 5). The options of `createAdmitter` are
+`capacities` (this section and section 1), `rank` ("Rank"), `waitPolicy`
+("Wait policy"), `reservations` ("Reservations"), and `now`.
 
 **Composition is the list.** A call starts when every capacity's cell for
 the context has room. The admitter then calls `takeRoom` on each, and
