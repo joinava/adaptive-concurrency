@@ -1142,9 +1142,31 @@ tokens in one call. Today it grants one.
 **Not included: `keyed`, and dropping idle cells.** A `keyed(keyOf,
 make)` helper would make one inner capacity per key, for example one
 adaptive limit per tenant inside one admitter. No goal needs it, and
-nothing has a limit per key today, so it is left out. A capacity also
-never drops a cell in this design. That needs a way for a capacity to
-learn that nothing uses a cell (see open question 3).
+nothing has a limit per key today, so it is left out.
+
+**Cells are kept.** A capacity never drops a cell that it has made. This
+is a tentative decision (see open question 3).
+
+- **Why dropping is not simple.** The admitter finds its lines by cell
+  object. If a capacity dropped a cell and later made a new one for the
+  same key, it would signal the new object, and a line that includes the
+  old one would never be served. So a capacity may drop a cell only when
+  no line includes it. The waiting count does not tell it that: a line
+  that waits on another cell still includes this one.
+- **What this asks of a caller.** The keys of a capacity must be bounded.
+  A bucket for each site or tenant is fine: that is thousands of small
+  objects at most. A bucket for each end user or each IP address is not.
+- **How to see a problem.** Each capacity that has a cell for each key
+  gives its number of cells, next to its maker, so that growth can be
+  watched.
+- **If a consumer needs keys without a bound,** add an optional
+  `Cell.recordLineCountChange(delta)`. The admitter calls it when a line
+  that includes the cell is made or dropped. A capacity then drops a cell
+  when that count is zero and the cell's state is what a new cell's would
+  be. It checks this in a sweep from time to time, for example when its
+  number of cells doubles, because a cell can become idle with no event,
+  as a bucket does when it refills. The method is optional, so adding it
+  breaks nothing.
 
 ### 5. `Limiter`
 
@@ -1206,9 +1228,15 @@ Not decided now, but none of these needs an interface change later:
   That is what batch schedulers do with run times. It would be two
   optional methods on a cell, and one more condition in the check before
   a take.
-- **Resolve a context once.** A dispatcher asks again and again for the
-  same context. A later `admitter.lineFor(context)` could return a handle
-  that skips `cellOf`.
+- **A handle for one context.** A dispatcher asks again and again for the
+  same context. A later `admitter.open(context)` could return a handle
+  that looks its cells up once. The handle could also have
+  `withdrawLast()`, which withdraws the handle's request that would be
+  granted last. Then the dispatcher needs no `AbortController` for each
+  request that waits, and keeps only a count for each context. This is
+  left out for now: it adds to the seam, the gain is only on the path
+  where a request waits, and it is not measured. `acquire` keeps its
+  signal in any case, for a direct caller.
 
 The core is checked against PR #17's benchmark (plan step 1), so each of these can be
 judged with numbers.
@@ -1275,7 +1303,7 @@ What stays as PR #17 has it:
   PR #17's rule that the dispatcher never retries.
 - **The dispatcher asks twice for a request that waits**: `tryAcquire`,
   then `acquire`. So the admitter looks up the request's cells twice.
-  This is accepted for now (see "Resolve a context once").
+  This is accepted for now (see "A handle for one context").
 - **The dispatcher withdraws its newest request** when a context wants
   fewer calls. Under `fifo()` and `priority()` that is the request with
   the largest rank. Under `lifo()` it is the one with the smallest. This
@@ -1345,7 +1373,7 @@ same repo.
 - **A context whose cells change.** `cellOf` runs once, when the request
   joins. A permit keeps its own state, so its release is unaffected.
 - **Many cells.** A line and its place on a cell are dropped when empty.
-  A capacity keeps its cells (see open question 3).
+  A capacity keeps its cells (see "Cells are kept").
 
 ## Compatibility and migration
 
@@ -1501,14 +1529,13 @@ Earlier drafts had these parts. All were dropped:
 2. **The Redis script.** Granting up to `n` tokens changes the script that
    running processes share. Is a rolling deploy with both scripts safe? Not
    checked yet.
-3. **Dropping idle cells.** A capacity with a cell per key, such as a
-   bucket per tenant, keeps every cell it has made. To bound memory it
-   must drop the cells that nothing uses. The waiting count can't tell
-   it: a line that waits on another cell still refers to this one, and so
-   does a permit. If the capacity dropped such a cell, `cellOf` would make
-   a second cell for the same key. How does a capacity learn that no line
-   and no permit refers to a cell? This must be answered before
-   `redisBucket` is used with many keys (plan step 5).
+3. **Dropping idle cells.** Tentative: cells are kept, and the keys of a
+   capacity must be bounded (see "Cells are kept"). Open: does any
+   consumer need keys without a bound? If one does, add the line count
+   that the same paragraph gives. Two other ways were set aside: weak
+   references to idle cells in the capacity, and a cell cache that the
+   admitter owns. The second changes `Capacity`, so it must be chosen
+   before the core is built, or not at all.
 4. **Per-item cost.** A capacity that charges per item can't know a call's
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
