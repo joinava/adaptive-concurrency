@@ -1167,7 +1167,7 @@ Not decided now, but none of these needs an interface change later:
   same context. A later `admitter.lineFor(context)` could return a handle
   that skips `cellOf`.
 
-A benchmark comes before the core (plan step 2), so each of these can be
+The core is checked against PR #17's benchmark (plan step 1), so each of these can be
 judged with numbers.
 
 ## Changes to the scheduling abstractions
@@ -1175,8 +1175,8 @@ judged with numbers.
 `@zingage/scheduling` needs two kinds of change. PR #17 is not merged, so
 both can be made with no breaking release.
 
-**Changes to what PR #17 defines.** All of these go into PR #17 itself,
-and are built first (plan step 1):
+**Changes to what PR #17 defines.** These go into PR #17 itself, and are
+built first (plan step 1):
 
 1. **`CallPermit` releases return nothing, and take a weight.** The three
    methods stay: `releaseAndRecordSuccess(weight?)`,
@@ -1207,7 +1207,10 @@ and are built first (plan step 1):
    did not declare.
 
 **What is new**, next to `Admitter` and `CallPermit`, which stay as the
-seam (plan steps 3, 5, 6, and 7):
+seam. The core of it, items 6 and 7 without `tokenBucket`, `leased`,
+`lifo`, `priority`, `delayedRefusals`, and the `reservations` option, goes
+into PR #17 too (plan step 1). The rest follows in later steps (plan steps
+4, 5, and 6):
 
 6. **`createAdmitter`, `MakeCapacity`, `Capacity`, `Cell`, `concurrency`,
    `tokenBucket`, `leased`, the ranks, the wait policy config, and the
@@ -1324,28 +1327,30 @@ rebuilt on it. 0.15.0 then ships the rebuild with the fixes already on main
 then, npm users stay on 0.14.0, which still has the head-of-line blocking
 and starvation bugs.
 
-1. **PR #17's own changes**, in PR #17: the `CallPermit` release shape,
-   the `tryAcquire` wording, the "permit means started" rule, `keyOf`,
-   and the five review fixes. See "Changes to the scheduling
-   abstractions". Then PR #17 can merge.
-2. **Benchmarks.** In both repos: acquire and release with free capacity,
-   and with a queue, for a plain limit, partitions, and a fake remote
-   bucket. Also one case for two splits that cross, under load: how long
-   the crossing requests wait, and how many time out. Record today's
-   numbers. This step does not depend on step 1.
-3. **The core** in `@zingage/scheduling`: `MakeCapacity`, `Capacity`,
-   `Cell`, `createAdmitter`, `concurrency`, `fifo`, and the `waitPolicy`
-   config's `maxWaiting` and `timeoutMs`. Rebuild `ConcurrencyLimit`.
-   Test the admitter against a model, as PR #17 does (see "The
-   model-based test" below).
-4. **Adaptive capacity.** `adaptiveConcurrency` with partitions, and
+1. **PR #17.** Everything in this step goes into PR #17 itself, in this
+   order. Then PR #17 can merge.
+   - **Its own changes:** the `CallPermit` release shape, the
+     `tryAcquire` wording, the "permit means started" rule, `keyOf`, and
+     the five review fixes. See "Changes to the scheduling abstractions".
+   - **The core:** `MakeCapacity`, `Capacity`, `Cell`, `createAdmitter`,
+     `concurrency`, `fifo`, and the `waitPolicy` config's `maxWaiting` and
+     `timeoutMs`. Test the admitter against a model, as PR #17 does (see
+     "The model-based test" below).
+   - **`ConcurrencyLimit`, rebuilt on the core.** Check its fast path
+     against the benchmark that PR #17 has.
+2. **Benchmarks** in `adaptive-concurrency`: acquire and release with free
+   capacity, and with a queue, for a plain limit, partitions, and a fake
+   remote bucket. Also one case for two splits that cross, under load:
+   how long the crossing requests wait, and how many time out. Record
+   today's numbers. This step does not depend on step 1.
+3. **Adaptive capacity.** `adaptiveConcurrency` with partitions, and
    `Limiter` on `createAdmitter`. Bring the tests forward.
-5. **Reservations.** The `reservations` option, in the admitter and in the
+4. **Reservations.** The `reservations` option, in the admitter and in the
    model. Run the crossing-splits benchmark with and without it, and
    choose the defaults from the numbers.
-6. **Time and leases.** `tokenBucket`, `leased`, and `redisBucket` with
+5. **Time and leases.** `tokenBucket`, `leased`, and `redisBucket` with
    the changed script.
-7. **Policies.** `lifo`, `priority`, and `delayedRefusals`.
+6. **Policies.** `lifo`, `priority`, and `delayedRefusals`.
 
 **The model-based test.** The model is the reference implementation from
 "The rule". It shares no code with the admitter's lines.
@@ -1361,7 +1366,7 @@ and starvation bugs.
 - **Time.** The test uses a fake clock for timeouts, ranks, and the
   timers of time-based capacities. A late timer is one of its events.
 
-The model test comes with step 3. There its capacities are plain limits
+The model test comes with step 1. There its capacities are plain limits
 and a test capacity whose cells share room, several to a list. It grows
 with each later step: partitions with shares and bursting, the
 `reservations` option, time-based cells, and new ranks are added to its
@@ -1460,7 +1465,7 @@ Earlier drafts had these parts. All were dropped:
    does a permit. If the capacity dropped such a cell, `cellOf` would make
    a second cell for the same key. How does a capacity learn that no line
    and no permit refers to a cell? This must be answered before
-   `redisBucket` is used with many keys (plan step 6).
+   `redisBucket` is used with many keys (plan step 5).
 4. **Per-item cost.** A capacity that charges per item can't know a call's
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
