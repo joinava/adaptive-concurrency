@@ -171,6 +171,9 @@ type Capacity<Context> = {
    * capacity calls the listener once per event, with every cell whose
    * answer may have become earlier: after a release, a limit increase, or
    * new tokens, and when an `Infinity` becomes a time.
+   *
+   * A capacity has at most one listener. A second call, while the first
+   * listener is still stored, throws. See "One capacity, one admitter".
    */
   onCellsChanged(
     listener: (cells: readonly Cell<Context>[]) => void,
@@ -315,8 +318,8 @@ anything that uses a cell can report to it.
   zero, and fetches that many. A capacity that drops idle cells keeps a
   cell while its count is above zero. A plain or partitioned limit has no
   method, and pays nothing.
-- **Why a `delta`.** Two admitters that share a cell just add up. The cell
-  keeps no list of who reported.
+- **Why a `delta`.** A serve that grants or moves many requests reports
+  once, and the cell keeps one number.
 - **Why a push.** PR #17 moved from a push to a pull between its waiting
   set and its dispatcher, because the push cost work on every submit.
   Here the push happens only when a request waits, and only on a cell
@@ -617,15 +620,25 @@ replaces `AllotmentUnavailableStrategy`. It returns one of:
 - `{ deadline }`: wait until then. `Infinity` means no deadline.
 - `{ refuse: error, at? }`: refuse, now or at a later time.
 
-`info` has the clock time, the number of requests that wait, and the
+`info` has the clock time, the number of requests that wait in the
+request's line, the number that wait in the whole admitter, and the
 blocking cell's `blockedUntil` answer.
 
 The built-in policies:
 
-- **`backlog({ maxWaiting, timeoutMs })`**: today's
+- **`backlog({ maxWaiting, maxWaitingTotal?, timeoutMs })`**: today's
   `BlockingBacklogRejection`. It also refuses at once when the blocking
   cell's time is after the request's deadline, with a `retryAfter` from
   that time.
+  - `maxWaiting` is a limit for each line. A request is refused when its
+    own line is full. With one total, the waiters of one full partition
+    would fill the backlog, and requests for partitions with room would
+    be refused: head-of-line blocking again, one level up.
+  - `maxWaitingTotal` is an optional limit for the whole admitter. Use it
+    when there may be many lines, for example one per tenant, to bound
+    memory.
+  - With a plain limit there is one line, so `maxWaiting` means what it
+    means today. With partitions it is now a limit for each partition.
 - **`refuseAtOnce()`**: today's default for a `Limiter`.
 - **`delayedRefuse({ delayMs })`**: today's `DelayedRejectStrategy`.
 - **`waitForever()`**: `ConcurrencyLimit`'s behavior.
@@ -721,10 +734,33 @@ first use and dropped when idle. It puts, for example, one adaptive limit
 per tenant inside one admitter. Then tenants share one admitter, with one rank and one wait
 policy.
 
-**Sharing a capacity between admitters** is allowed: each admitter
-subscribes to the capacity, and their waiting counts add up. The admitters don't share a queue, so nothing orders
-their requests against each other. Prefer one admitter with `keyed` when
-that order matters.
+**One capacity, one admitter.** A capacity can't be shared between
+admitters. `onCellsChanged` throws on a second listener, and the error
+says what to do.
+
+- **Why.** One pool of room needs one queue. The rule orders requests by
+  rank, and a rank means something only inside one admitter. With two
+  admitters on one capacity, nothing can order their requests against
+  each other. In practice it is worse than "no order": the capacity would
+  call its listeners in the order they subscribed, so the first admitter
+  would be offered all new room first, and could starve the second. This
+  is problem 8, two queues for one resource, in another form.
+- **What to do.** Use one admitter. What looks like a need for two is
+  usually a need for different treatment by context, which one admitter
+  gives:
+  - different capacities for different requests: `cellOf` may return
+    `undefined`, and each capacity takes `appliesTo`;
+  - a different rank or wait policy for different requests: both get the
+    context;
+  - one limit per tenant: `keyed`.
+- **If two admitters must draw on one resource**, the resource has to say
+  how its room is split between them. That is what cells are for. A later
+  helper could give each admitter its own capacity over one pool, with a
+  share rule between them, as partitions have today. A Redis bucket
+  shared by several processes already works this way: each process has
+  its own leased cell, and the bucket splits tokens between them, first
+  come, first served. Nothing in `Capacity` or `Cell` has to change for
+  this, and this design does not include it.
 
 ### 5. `Limiter`
 
@@ -861,7 +897,7 @@ same repo.
 | `AcquireStrategy`, `AllotmentReservation` | Replaced by `Capacity` and `Cell`. An adapter, `fromAcquireStrategy`, gives an old synchronous strategy one cell, for one release. An old async strategy has no adapter. |
 | `SemaphoreStrategy`, `PartitionedStrategy` | `adaptiveConcurrency()`, without and with `partitions`. |
 | `RedisTokenBucketStrategy` (`inner`, `appliesTo`) | `redisBucket()` in the `capacities` list. |
-| `AllotmentUnavailableStrategy` and the built-in ones | The wait policies. |
+| `AllotmentUnavailableStrategy` and the built-in ones | The wait policies. `backlog`'s `maxWaiting` is a limit for each line, so with partitions it is now per partition. |
 | `WaiterQueue`, `LinkedWaiterQueue`, `capacityGroup`, `peekNext` | Removed. |
 | Factories | Same signatures. |
 
