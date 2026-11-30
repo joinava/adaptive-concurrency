@@ -740,9 +740,11 @@ for how long, and how it is refused. It replaces
 `AllotmentUnavailableStrategy`. It is a config object:
 
 ```ts
-waitPolicy?: {
-  /** How many requests may wait. Each default: `Infinity`. */
-  maxWaiting?: { perLine?: number; total?: number };
+waitPolicy: {
+  /** How many requests may wait. At least one of the two is required. */
+  maxWaiting:
+    | { perLine: number; total?: number }
+    | { perLine?: number; total: number };
 
   /** How long a request may wait. Default: `Infinity`. */
   timeoutMs?: number | ((context: Context) => number);
@@ -764,8 +766,10 @@ waitPolicy?: {
   refused: head-of-line blocking again, one level up.
 - `total` is a limit for the whole admitter. Use it when there may be many
   lines, for example one per tenant, to bound memory.
-- A request is refused when either limit is reached. So `{ total: 100 }`
-  means "100 in all, in any lines", and no combination is an error.
+- At least one of the two is required. A limit that is left out is
+  `Infinity`. A request is refused when either limit is reached. So
+  `{ total: 100 }` means "100 in all, in any lines", and no combination
+  is an error.
 - With a plain limit there is one line, so `perLine` is today's
   `backlogSize`. With partitions it is a limit for each partition.
 
@@ -810,7 +814,7 @@ backpressure on a caller that would retry at once. It is today's
 | No strategy (a `Limiter`'s default): refuse at once | `{ maxWaiting: { perLine: 0 } }` |
 | `DelayedRejectStrategy` | `{ maxWaiting: { perLine: 0 }, delayedRefusals: { delayMs } }` |
 | `BlockingBacklogRejection` | `{ maxWaiting: { perLine: n }, timeoutMs }` |
-| Wait forever (`ConcurrencyLimit`) | no `waitPolicy`, or `{}` |
+| Wait forever (`ConcurrencyLimit`) | `{ maxWaiting: { perLine: Infinity } }` |
 
 A backlog with a delayed refusal for a request that finds its line full is
 new: `{ maxWaiting: { perLine: n }, timeoutMs, delayedRefusals }`.
@@ -818,8 +822,12 @@ new: `{ maxWaiting: { perLine: n }, timeoutMs, delayedRefusals }`.
 existed to put low priority partitions behind others, which `priority()`
 now does.
 
-**Defaults.** `createAdmitter` with no `waitPolicy` waits forever, as
-`ConcurrencyLimit` does. A `Limiter` with none refuses at once, as today.
+**No default in `createAdmitter`.** `waitPolicy` is required, and so is
+`maxWaiting` in it. So the code that makes an admitter always says how
+many requests may wait. A queue with no limit has to be asked for:
+`maxWaiting: { perLine: Infinity }`, which is what `ConcurrencyLimit`
+passes. A `Limiter` has a default of its own: with no `waitPolicy`, it
+refuses at once, as today.
 
 **Why a config, and not a function.** One object covers every policy that
 this design needs, with less public surface than a function and a factory
