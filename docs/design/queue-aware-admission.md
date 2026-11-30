@@ -128,7 +128,7 @@ In combining the scheduling prototype with today's `Limiter`:
 | call | One run of the caller's work. It starts when its request gets a permit, and ends when the permit is released. | |
 | request | One ask for a permit, made with a context. It waits in the admitter until it gets a permit, is refused, or is withdrawn. A granted request becomes one call. A request that waits is a *waiter*. | |
 | admitter | Decides when a call may start. From PR #17. | `Limiter` is one. |
-| permit | The right to run one call. Released once, with the outcome. PR #17's `CallPermit`. | `LimitAllotment`, and the "hold" and "receipt" of earlier drafts. |
+| permit | The right to run one call. Released once, with the outcome. PR #17's `CallPermit`. The caller holds the admitter's permit, and the admitter holds a permit from each cell. | `LimitAllotment`, and the "hold" and "receipt" of earlier drafts. |
 | capacity | A model of one resource. No queue. | `AcquireStrategy` |
 | cell | The part of a capacity that a request draws from. Its answer to "may one more call start now?" does not depend on which request asks. | `capacityGroup`, `groupOf`, refusal scopes |
 | room | A cell has room when one more call may start now. | |
@@ -193,6 +193,9 @@ type Cell<Context> = {
    * Counts one more call against the cell, and returns the permit that
    * gives the room back. The caller must have got `0` from `blockedUntil`
    * in the same synchronous step. Otherwise `take` throws a contract error.
+   *
+   * The caller must release the returned permit exactly once. The cell
+   * may rely on that, and need not guard against a second release.
    */
   take(context: Context, now: number): CallPermit;
 
@@ -275,6 +278,28 @@ time, so a release never runs a resolver again (problem 5). Only `take`
 makes a permit, so nothing can release room that was never taken. Both
 `onAllotmentReleased` methods go away (problem 6).
 
+**Who releases what, and how often.** There are two permits for each call,
+and the rule for a second release differs between them:
+
+- **The admitter's permit** is the one the caller gets. It ignores a
+  second release. The first release counts, and any later one changes
+  nothing and is reported as a caller's bug. A release that counts twice
+  would let the limit admit more calls than it allows, with no sign of
+  it, so this is enforced in code, in one place.
+- **A cell's permit** comes from `take`, and only the admitter holds it.
+  The admitter releases it exactly once, when the admitter's permit is
+  released for the first time. So a cell never sees a second release, and
+  no capacity has to guard against one.
+
+The admitter's permit does not expose the cell's permits. It keeps them in
+a closure or a `#private` field: there is no property and no getter that
+gives them out. A TypeScript `private` field is not enough, because it is
+still there at run time. Otherwise a caller could release a cell's permit
+directly, and go around the guard.
+
+Anything else that uses a cell directly takes on the admitter's duty: it
+releases each cell permit exactly once.
+
 **Two signals, in opposite directions.** They are separate, and neither
 needs the other:
 
@@ -349,10 +374,10 @@ const admitter = createAdmitter<Ctx>({
 the context answers `0`. The admitter then calls `take` on each. There is
 no `all()` and no wrapper.
 
-- With one cell, the admitter grants that cell's permit as it is.
-- With several, it grants one permit that releases each of them with the
-  same outcome.
-- With none, the call starts at once, with a permit that does nothing. So a
+- The admitter always grants its own permit, whatever the number of
+  cells. That permit releases each cell's permit with the same outcome,
+  on its first release only (see "Who releases what, and how often").
+- With no cell, the call starts at once, with a permit that does nothing. So a
   bypass is a context that no capacity applies to. `createAdmitter` also
   takes `appliesTo` as a short form for all its capacities.
 
@@ -555,10 +580,10 @@ capacity calls its listeners, and the admitter serves the cells, all before
 the release returns. No new request can run in between. PR #17's
 `ConcurrencyLimit` already grants inside its release.
 
-**A permit for several cells is released as one event.** The admitter made
-that permit, so its release goes through the admitter. The admitter
-releases every part, collects the cells that the capacities name, and
-serves them together once. Otherwise a line that needs two of those cells
+**A permit for several cells is released as one event.** Every release
+goes through the admitter's permit. The admitter releases every cell's
+permit, collects the cells that the capacities name, and serves them
+together once. Otherwise a line that needs two of those cells
 would be served after the first release, find the second cell still
 blocked, and might be passed.
 
@@ -800,8 +825,10 @@ goes first under `fifo()`.
 
 Not decided now, but none of these needs an interface change later:
 
-- **Shared permits.** The admitter releases each permit once. So
-  `concurrency(n)` can return the same permit object from every `take`.
+- **Shared cell permits.** The admitter releases each cell permit exactly
+  once, by construction. So `concurrency(n)` can return the same permit
+  object from every `take`. A call on a plain limit then costs one
+  object, the admitter's permit.
 - **No allocation to ask.** `blockedUntil` returns a number.
 - **No promise on the fast path.** `tryAcquire` is synchronous end to end,
   for every capacity, because every check is.
@@ -886,6 +913,8 @@ same repo.
 - **Limit decrease.** Nothing to serve. In-flight calls drain the excess.
 - **A release that throws.** The admitter catches it, reports it, and still
   serves. A permit's release never throws to its caller.
+- **A second release of the same permit.** Ignored, and reported the same
+  way. The cells are not touched.
 - **A cell method that throws.** The admitter refuses that request with the
   error, and keeps serving, so one fault doesn't stall a line.
 - **A request that leaves a line** (abort, deadline): removed in constant
@@ -968,6 +997,8 @@ Tests to bring forward:
   `claude/backlog-fairness-gate-d8f0fe`;
 - RTT start time, and the wakeup after a cancel (PR #26);
 - every `BlockingBacklogRejection` test for timeout, abort, and expiry;
+- new: a second release of a permit changes nothing and is reported; the
+  admitter's permit gives no way to reach a cell's permit;
 - new: a release goes to the partition that admitted the call even when
   the resolver's answer changes; a bucket waiter is tried at its time and
   not on unrelated releases; a request waits through a slow or failed
@@ -1016,10 +1047,7 @@ Earlier drafts had these parts. This draft drops them:
 2. **The Redis script.** Granting up to `n` tokens changes the script that
    running processes share. Is a rolling deploy with both scripts safe? Not
    checked yet.
-3. **The once-only rule for permits.** Shared permits rely on the admitter
-   releasing each permit once. Document that for third-party capacities, or
-   keep shared permits to built-in ones?
-4. **Per-item cost.** A capacity that charges per item can't know a call's
+3. **Per-item cost.** A capacity that charges per item can't know a call's
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
    `CallPermit.bound?(itemCount)`. Wait for a consumer?
