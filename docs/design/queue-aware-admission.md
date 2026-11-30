@@ -65,8 +65,7 @@ admitter:
   increase goes to a waiting request that can use it. A new request never
   takes it first.
 - **Many scheduling policies.** Priority between partitions or tenants,
-  weighted fairness, guaranteed shares with bursting, and backlog limits
-  and timeouts.
+  guaranteed shares with bursting, and backlog limits and timeouts.
 - **Batching.** The admitter works with the dispatcher's late binding: work
   that waits for a permit can still join a batch, be expedited, or be
   cancelled.
@@ -596,16 +595,19 @@ The built-in ranks:
   The rank is fixed when the request joins, and nothing is sorted again.
   `agingMs` must be finite. The larger it is, the closer the order is to
   strict priority, where a higher level always goes first.
-- **`weightedFair({ flowOf, weightOf })`**: a virtual finish time, as in
-  start-time fair queueing. Each flow, for example a tenant, gets grants in
-  proportion to its weight. This rank keeps a little state, so a rank may
-  also be an object with a `granted` hook.
+
+**Not included: weighted fairness.** A rank that gives each flow, for
+example each tenant, grants in proportion to a weight is left out for now.
+It can't be a plain function of the request: it must know when a request
+is granted, and when one leaves without a grant. It could be added later
+by letting a rank be an object with a hook for each of those two events.
+Nothing else in the design would change.
 
 **Rank and capacity are separate tools.** A partition's guaranteed share and
 burst cap are capacity rules: hard limits, however requests are ordered.
 Rank decides who goes first among requests that capacity would admit. For
-example, partitions keep bulk work to 20% at saturation, and
-`weightedFair` splits that share between tenants.
+example, partitions keep bulk work to 20% at saturation, and `priority()`
+orders the requests inside that share.
 
 #### Wait policy
 
@@ -716,8 +718,8 @@ tokens in one call. Today it grants one.
 
 **`keyed(keyOf, make)`** (scheduling): one inner capacity per key, made on
 first use and dropped when idle. It puts, for example, one adaptive limit
-per tenant inside one admitter. Then tenants share one queue, and a rank
-such as `weightedFair` can order them.
+per tenant inside one admitter. Then tenants share one admitter, with one rank and one wait
+policy.
 
 **Sharing a capacity between admitters** is allowed: each admitter
 subscribes to the capacity, and their waiting counts add up. The admitters don't share a queue, so nothing orders
@@ -759,6 +761,7 @@ Not decided now, but none of these needs an interface change later:
 - **Rank structures.** A rank is a number, so a line can be a list, a heap,
   or buckets, by policy.
 - **One timer per cell**, not per request.
+- **Ranks with state**, such as weighted fairness. See "Rank".
 - **Resolve a context once.** A dispatcher asks again and again for the
   same context. A later `admitter.lineFor(context)` could return a handle
   that skips `cellOf`.
@@ -882,7 +885,7 @@ and starvation bugs.
    `Limiter` on `createAdmitter`. Bring the tests forward.
 4. **Time and leases.** `tokenBucket`, cell timers, `leased`, and
    `redisBucket` with the changed script.
-5. **Policies.** `lifo`, `priority`, `weightedFair`, `backlog`,
+5. **Policies.** `lifo`, `priority`, `backlog`,
    `delayedRefuse`, and `keyed`.
 6. **Cleanup.** Remove `fromAcquireStrategy` after one release.
 
