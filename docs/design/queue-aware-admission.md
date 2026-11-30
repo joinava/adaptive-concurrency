@@ -362,7 +362,7 @@ anything that uses a cell can report to it.
 const admitter = createAdmitter<Ctx>({
   capacities: [adaptiveConcurrency({ limit, partitions }), redisBucket({ bucket, keyOf })],
   rank: priority({ priorityOf: (c) => c.priority, agingMs: 2_000 }),
-  waitPolicy: backlog({ maxWaiting: 1_000, timeoutMs: 5_000 }),
+  waitPolicy: { maxWaiting: { perLine: 1_000 }, timeoutMs: 5_000 },
   now: performance.now,
 });
 ```
@@ -494,7 +494,7 @@ The admitter looks up the request's cells with `cellOf`, and then:
    request never joins a line. `tryAcquire` does only this step, and
    returns `undefined` if it fails.
 2. **Otherwise the request joins its line**, at its place by rank.
-   `waitPolicy` runs first, and may refuse it.
+   The wait policy is checked first, and may refuse it.
 3. **A new line picks the cell to wait on:** the first of its cells that is
    blocked, in list order. If none is blocked, it picks the first of its
    cells that another line waits on. A line that already exists keeps the
@@ -648,44 +648,100 @@ orders the requests inside that share.
 
 #### Wait policy
 
-`waitPolicy(context, info)` runs when a request can't get a permit at once. It
-replaces `AllotmentUnavailableStrategy`. It returns one of:
+The wait policy says whether a request that can't start at once may wait,
+for how long, and how it is refused. It replaces
+`AllotmentUnavailableStrategy`. It is a plain object, not a function:
 
-- `{ deadline }`: wait until then. `Infinity` means no deadline.
-- `{ refuse: error, at? }`: refuse, now or at a later time.
+```ts
+waitPolicy?: {
+  /** How many requests may wait. At least one of the two is required. */
+  maxWaiting:
+    | { perLine: number; total?: number }
+    | { perLine?: number; total: number };
 
-`info` has the clock time, the number of requests that wait in the
-request's line, the number that wait in the whole admitter, and the
-blocking cell's `blockedUntil` answer.
+  /** How long a request may wait. Default: `Infinity`. */
+  timeoutMs?: number | ((context: Context) => number);
 
-The built-in policies:
+  /** Hold back a refusal that is made on arrival. Default: no delay. */
+  delayedRefusals?: {
+    delayMs: number | ((context: Context) => number);
+    /** Default: 100. Past it, a refusal is not delayed. */
+    maxConcurrentDelays?: number;
+  };
+};
+```
 
-- **`backlog({ maxWaiting, maxWaitingTotal?, timeoutMs })`**: today's
-  `BlockingBacklogRejection`. It also refuses at once when the blocking
-  cell's time is after the request's deadline, with a `retryAfter` from
-  that time.
-  - `maxWaiting` is a limit for each line. A request is refused when its
-    own line is full. With one total, the waiters of one full partition
-    would fill the backlog, and requests for partitions with room would
-    be refused: head-of-line blocking again, one level up.
-  - `maxWaitingTotal` is an optional limit for the whole admitter. Use it
-    when there may be many lines, for example one per tenant, to bound
-    memory.
-  - With a plain limit there is one line, so `maxWaiting` means what it
-    means today. With partitions it is now a limit for each partition.
-- **`refuseAtOnce()`**: today's default for a `Limiter`.
-- **`delayedRefuse({ delayMs })`**: today's `DelayedRejectStrategy`.
-- **`waitForever()`**: `ConcurrencyLimit`'s behavior.
+**`maxWaiting`.**
 
+- `perLine` is a limit for each line. A request is refused when its own
+  line is full. With only a total, the waiters of one full partition would
+  fill the backlog, and requests for partitions with room would be
+  refused: head-of-line blocking again, one level up.
+- `total` is a limit for the whole admitter. Use it when there may be many
+  lines, for example one per tenant, to bound memory.
+- With only `total`, `perLine` is the same number: "100 in all, in any
+  lines". With both, a `perLine` above `total` is lowered to `total`. This
+  changes no behavior, since the total would refuse first, and it means no
+  combination is an error.
+- With a plain limit there is one line, so `perLine` is today's
+  `backlogSize`. With partitions it is a limit for each partition.
+
+**`timeoutMs`.** A request that still waits after this long is refused. A
+function of the context gives each request its own timeout, as today's
+`backlogTimeout` does.
+
+**Refusals.** A request is refused in two ways:
+
+- **On arrival**, when it can't start and may not wait: its line is full,
+  the admitter is full, or the blocking cell answered a time that is after
+  the request's timeout. In the last case the refusal carries a
+  `retryAfter` from that time.
+- **After a wait**, when its timeout passes.
+
+The admitter makes the refusal's error, which says which of these it was.
 A refused request resolves `acquire` with `{ ok: false, error }`. For a
 dispatcher, that is PR #17's refusal: the waiting set cancels one call's
 items.
 
+**`delayedRefusals`** holds back a refusal on arrival for `delayMs`, as
+backpressure on a caller that would retry at once. It is today's
+`DelayedRejectStrategy`.
+
+- It applies only to a refusal on arrival. A request that timed out has
+  already waited.
+- A delayed request is not waiting. It takes no place in a line, and gets
+  no permit if room appears during the delay.
+- `maxConcurrentDelays` bounds the number of delays that run at once.
+  Refusals pile up under overload, and each delay is a pending promise.
+  It sits inside `delayedRefusals`, so it can't be given without a delay.
+
+**Today's strategies, as configs:**
+
+| Today | `waitPolicy` |
+| --- | --- |
+| No strategy (a `Limiter`'s default): refuse at once | `{ maxWaiting: { perLine: 0 } }` |
+| `DelayedRejectStrategy` | `{ maxWaiting: { perLine: 0 }, delayedRefusals: { delayMs } }` |
+| `BlockingBacklogRejection` | `{ maxWaiting: { perLine: n }, timeoutMs }` |
+| Wait forever (`ConcurrencyLimit`) | `{ maxWaiting: { perLine: Infinity } }` |
+
+A backlog with a delayed refusal for a request that finds its line full is
+new: `{ maxWaiting: { perLine: n }, timeoutMs, delayedRefusals }`.
+
+**Defaults.** `createAdmitter` with no `waitPolicy` waits forever, as
+`ConcurrencyLimit` does. A `Limiter` with none refuses at once, as today.
+
+**Why a config, and not a function.** One object covers every policy that
+this design needs. A function would add public surface: its `info`
+argument, its return type, and a factory for each policy. The config also
+lets the model-based test generate policies as numbers. If a policy is
+needed that the config can't express, `waitPolicy` can later take a
+function as well, with no breaking change.
+
 **Deadlines and dispatchers.** A dispatcher's request stands for whichever
-items bind when the permit arrives, so a deadline on the request can cancel
-items that only just arrived. Behind a dispatcher, use `waitForever()`, and
-give each item its own deadline through `submit`'s `signal`. Deadlines in
-the wait policy are for direct callers.
+items bind when the permit arrives, so a timeout on the request can cancel
+items that only just arrived. Behind a dispatcher, leave `timeoutMs` out,
+and give each item its own deadline through `submit`'s `signal`. Timeouts
+in the wait policy are for direct callers.
 
 `DelayedThenBlockingRejection` has no direct replacement. Its delay
 existed to put low priority partitions behind others, which `priority()`
@@ -723,7 +779,7 @@ locally:
 - Tokens that nobody uses for a while are given back.
 
 A wait on a remote cell never fails a request. Only the wait policy's
-deadline and the caller's signal end a wait.
+timeout and the caller's signal end a wait.
 
 By default a cell fetches only what its waiting count says, so the behavior across
 processes matches today's: one token per call, taken from Redis before the
@@ -737,7 +793,8 @@ capacity only supplies its two remote calls.
 ### 4. The built-in capacities
 
 **`concurrency(n)`** (scheduling): one cell. `ConcurrencyLimit` becomes
-`createAdmitter({ capacities: [concurrency(n)], waitPolicy: waitForever() })`.
+`createAdmitter({ capacities: [concurrency(n)] })`, which waits forever by
+default.
 
 **`tokenBucket({ size, refillPerSecond, keyOf? })`** (scheduling): local.
 One cell per key. Its answer is `0` or the time of the next token. It never
@@ -785,8 +842,8 @@ says what to do.
   gives:
   - different capacities for different requests: `cellOf` may return
     `undefined`, and each capacity takes `appliesTo`;
-  - a different rank or wait policy for different requests: both get the
-    context;
+  - a different rank, timeout, or refusal delay for different requests:
+    each may be a function of the context;
   - one limit per tenant: `keyed`.
 - **If two admitters must draw on one resource**, the resource has to say
   how its room is split between them. That is what cells are for. A later
@@ -801,7 +858,8 @@ says what to do.
 
 `Limiter` stays as the main API of `adaptive-concurrency`. It is an
 admitter: `createAdmitter` with `adaptiveConcurrency`, any extra
-capacities, and `refuseAtOnce()` as the default wait policy.
+capacities, and a default wait policy that refuses at once:
+`{ maxWaiting: { perLine: 0 } }`.
 
 - `LimitAllotment` is `CallPermit`. One type, with one name exported from
   each package.
@@ -850,7 +908,7 @@ numbers.
 What `@zingage/scheduling` needs, beyond what PR #17 has:
 
 1. **`createAdmitter`, `Capacity`, `Cell`, the ranks, and the wait
-   policies**, next to `Admitter` and `CallPermit`, which stay as the seam.
+   policy config**, next to `Admitter` and `CallPermit`, which stay as the seam.
    `ConcurrencyLimit` is rebuilt on them, and its fast path is checked
    against the PR's benchmark. The dispatcher doesn't change.
 2. **A narrower `tryAcquire` rule.** `tryAcquire` is the synchronous fast
@@ -890,7 +948,7 @@ and `adaptive-concurrency` takes it as a peer dependency.
 - **`@zingage/scheduling`**: items, waiting sets, the dispatcher, sharing,
   `Admitter`, `CallPermit`, `createAdmitter`, `Capacity`, `Cell`,
   `concurrency`, `tokenBucket`, `keyed`, `leased`, the ranks, and the wait
-  policies.
+  policy config.
 - **`adaptive-concurrency`**: the limit algorithms, `adaptiveConcurrency`,
   `Limiter`, metrics, and the factories.
 - **`@adaptive-concurrency/redis`**: `RedisTokenBucket` and `redisBucket`.
@@ -939,7 +997,7 @@ same repo.
 | `AcquireStrategy`, `AllotmentReservation` | Replaced by `Capacity` and `Cell`. An adapter, `fromAcquireStrategy`, gives an old synchronous strategy one cell, for one release. An old async strategy has no adapter. |
 | `SemaphoreStrategy`, `PartitionedStrategy` | `adaptiveConcurrency()`, without and with `partitions`. |
 | `RedisTokenBucketStrategy` (`inner`, `appliesTo`) | `redisBucket()` in the `capacities` list. |
-| `AllotmentUnavailableStrategy` and the built-in ones | The wait policies. `backlog`'s `maxWaiting` is a limit for each line, so with partitions it is now per partition. |
+| `AllotmentUnavailableStrategy` and the built-in ones | The `waitPolicy` config. See the table in "Wait policy". `backlogSize` becomes `maxWaiting.perLine`, so with partitions it is now per partition. `delayMsForContext` becomes `delayedRefusals.delayMs`. A custom strategy has no replacement yet. |
 | `WaiterQueue`, `LinkedWaiterQueue`, `capacityGroup`, `peekNext` | Removed. |
 | Factories | Same signatures. |
 
@@ -956,15 +1014,15 @@ and starvation bugs.
    and with a queue, for a plain limit, partitions, and a fake remote
    bucket. Record today's numbers.
 2. **The core** in `@zingage/scheduling`: `Capacity`, `Cell`,
-   `createAdmitter`, `concurrency`, `fifo`, `waitForever`, and the narrower
+   `createAdmitter`, `concurrency`, `fifo`, waiting with no limit, and the narrower
    `tryAcquire` rule. Rebuild `ConcurrencyLimit`. Test the admitter against
    a model, as PR #17 does (see "The model-based test" below).
 3. **Adaptive capacity.** `adaptiveConcurrency` with partitions, and
    `Limiter` on `createAdmitter`. Bring the tests forward.
 4. **Time and leases.** `tokenBucket`, cell timers, `leased`, and
    `redisBucket` with the changed script.
-5. **Policies.** `lifo`, `priority`, `backlog`,
-   `delayedRefuse`, and `keyed`.
+5. **Policies.** `lifo`, `priority`, the rest of the `waitPolicy` config
+   (`maxWaiting`, `timeoutMs`, `delayedRefusals`), and `keyed`.
 6. **Cleanup.** Remove `fromAcquireStrategy` after one release.
 
 **The model-based test.** The model is the reference implementation from
@@ -1033,6 +1091,9 @@ Earlier drafts had these parts. This draft drops them:
 - **A set of eligible lines across all cells.** A line now waits on one
   cell.
 - **A ranking policy with four hooks.** A rank is now a number.
+- **A wait policy function**, `waitPolicy(context, info)`, with built-in
+  `backlog`, `refuseAtOnce`, `delayedRefuse`, and `waitForever`. One
+  config object covers all four.
 - **`notBefore`.** It only rebuilt the delay of
   `DelayedThenBlockingRejection`.
 - **A queue inside today's `Limiter`**, with refusal scopes and `groupOf`.
