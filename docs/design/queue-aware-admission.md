@@ -1068,6 +1068,12 @@ capacities, and a default wait policy that refuses at once:
 - `LimitAllotment` is `CallPermit`. One type, with one name exported from
   each package.
 - `Result<LimitAllotment>` is PR #17's `AdmissionResult`.
+- `withLimiter` and `makeLimitedFunction` are the way to use a `Limiter`
+  directly. They get the permit, start the call in the same step, and
+  release the permit with the call's outcome, so a caller can't keep a
+  permit without a running call. `acquire` is the low-level form, for a
+  dispatcher or for a wrapper of that kind. Code that calls it takes on
+  the duty in "A permit means that the call has started".
 - `acquire` takes `(context, signal)`, as every admitter does. Today's
   `acquire({ context, signal })` goes away in the same breaking release.
   There is no second form.
