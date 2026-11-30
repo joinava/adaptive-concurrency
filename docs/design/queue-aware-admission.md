@@ -356,8 +356,10 @@ no `all()` and no wrapper.
 
 #### The rule
 
-The admitter's behavior is one rule. The subsections after this one only
-describe how the admitter follows the rule without a scan.
+The admitter's intended behavior is one rule. The subsections after this
+one describe how the admitter follows the rule without a scan. The admitter
+is allowed one deviation from the rule, for performance: see "Where the
+index and the rule differ".
 
 > **Rule.** Whenever something changes, the admitter grants a permit to the
 > waiting request with the smallest rank, among those whose cells all
@@ -440,7 +442,8 @@ What the index saves, compared with the scan:
   requests that wait on another cell.
 - **A cheap fast path.** "Does a line wait on this cell?" is one lookup.
 
-**Where the index and the rule differ.** Only when a timer fires late. A
+**Where the index and the rule differ.** Only when a timer fires late.
+This is the one deviation that the design allows. A
 line waits on a bucket that answered "ask again at T". Another of its
 cells changes after T, but before the timer fires. The scan would ask the
 bucket and grant. The index does not look at the line until the timer
