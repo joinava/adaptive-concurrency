@@ -135,7 +135,7 @@ In combining the scheduling prototype with today's `Limiter`:
 | rank | A request's number in the order. Smallest first. | priority and enqueue direction |
 | refusal | A final "no" for a request. From PR #17. | "allotment unavailable" |
 | reservation | Room in a cell that the admitter has taken for a waiting request, whose call has not started. The request *has a reservation on* the cell. See "Reservations". | |
-| waiting count | For one cell: the number of calls for which some user of the cell is about to call `takeRoom`, or would if the cell were not blocked. | `waitingCount()` |
+| waiting count | For one cell: the number of calls for which the admitter is about to call `takeRoom`, or would if the cell were not blocked. | `waitingCount()` |
 
 A cell that has no room is *blocked*. That is "not now", never a refusal.
 This design does not use "lane" or "eligible", which PR #17 uses for
@@ -371,11 +371,10 @@ problem 8, two queues for one resource, in another form.
   this, and this design does not include it.
 
 **The waiting count.** A cell's waiting count is the number of calls for
-which some user of the cell is about to call `takeRoom`, or would call it if the
-cell were not blocked. The definition doesn't mention admitters, so
-anything that uses a cell can report to it.
+which the admitter is about to call `takeRoom`, or would call it if the
+cell were not blocked.
 
-- **Who reports.** An admitter adds one for each of its requests that
+- **Who reports.** The admitter adds one for each of its requests that
   waits on the cell, and takes one away when that request is granted,
   leaves, or moves to wait on another cell. A request that the fast path
   grants is never counted.
@@ -1045,8 +1044,10 @@ capacity only supplies its two remote calls.
 
 Each of these returns a `MakeCapacity`.
 
-**`concurrency(n)`** (scheduling): one cell. `ConcurrencyLimit` becomes
-`createAdmitter({ capacities: [concurrency(n)] })`.
+**`concurrency(n)`** (scheduling): one cell. It returns its
+`runningCount` next to its maker. `ConcurrencyLimit` is built on
+`createAdmitter({ capacities: [concurrency(n)] })`, and keeps its public
+shape (see "Changes to the scheduling abstractions").
 
 **`tokenBucket({ size, refillPerSecond, keyOf? })`** (scheduling): local.
 One cell per key. Its room comes back with time, so it does the work that
@@ -1159,39 +1160,81 @@ numbers.
 
 ## Changes to the scheduling abstractions
 
-What `@zingage/scheduling` needs, beyond what PR #17 has:
+`@zingage/scheduling` needs two kinds of change. PR #17 is not merged, so
+both can be made with no breaking release.
 
-1. **`createAdmitter`, `MakeCapacity`, `Capacity`, `Cell`, the ranks, and the wait policy
-   config**, next to `Admitter` and `CallPermit`, which stay as the seam.
-   `ConcurrencyLimit` is rebuilt on them, and its fast path is checked
-   against the PR's benchmark. The dispatcher doesn't change.
-2. **A narrower `tryAcquire` rule.** `tryAcquire` is the synchronous fast
-   path: it returns a permit, or `undefined` to say "call `acquire`". It
-   returns `undefined` only when one of the request's cells is blocked. PR
-   #17's
-   rule, `undefined` whenever any request waits in the admitter, is too
-   broad. See "When a request arrives".
-3. **"Not now" never reaches the dispatcher.** A blocked cell makes a
-   request wait in the admitter. Only the wait policy refuses. This keeps
-   PR #17's rule that the dispatcher never retries.
-4. **Structured contexts.** Capacities and ranks read fields such as
-   partition, tenant, and priority. PR #17's plan already proposes
-   `keyOf(context)` for this.
-5. **`CallPermit` releases return nothing**, and take the weight as a plain
-   number (decided, for now: it needs no object per release). Today they
-   return a promise that is always settled, and take `{ itemCount }`. A
+**Changes to what PR #17 defines.** All of these go into PR #17 itself,
+and are built first (plan step 1):
+
+1. **`CallPermit` releases return nothing, and take a weight.** The three
+   methods stay: `releaseAndRecordSuccess(weight?)`,
+   `releaseAndRecordDropped(weight?)`, and `releaseAndIgnore()`. Today
+   they return a promise that is always settled, and take
+   `{ itemCount }`. The weight is a plain number, so a release needs no
+   object. The dispatcher passes its number of items as the weight. A
    release must update its capacity before it returns, because the
    handoff depends on it.
-6. **Names.** The admitter's parts follow PR #17's naming rule: a function
-   that responds to an event is named `handleX`, and a function that
-   stores a listener is named `onX`. So the function that a capacity
-   maker gets is `handleCellsChanged`, as a `MakeWaitingSet` gets
-   `handleChanged`, and the wait policy option is `waitPolicy`, not
-   `onWait`. A cell is given no listener, so its method is
-   `recordWaitingCountChange`, not `handleX`. For the terms that are not
-   reused, see "Terms".
+2. **A narrower `tryAcquire` rule.** `tryAcquire` is the synchronous fast
+   path: it returns a permit, or `undefined` to say "call `acquire`". PR
+   #17 says it must return `undefined` whenever any request waits in the
+   admitter. The new wording: it returns `undefined` when the request
+   can't start now, or when it may not pass a request that waits. For
+   `ConcurrencyLimit`, which has one cell, the behavior does not change.
+   See "When a request arrives" and "Reservations".
+3. **A permit means that the call has started.** This goes into
+   `CallPermit`'s documentation. See "Permits and release".
+4. **`keyOf(context)`.** A waiting set's `groupOf` returns the context, and
+   a new `keyOf` gives the value that the lanes and the dispatcher's
+   request counts compare by. Today the group is both the context and the
+   `Map` key, so a context can't be an object with a partition, a tenant,
+   and a priority. PR #17's plan lists this as later work.
+5. **The five review fixes**, from the branch
+   `claude/scheduling-pr17-review-fixes`: a cancelled item that is still
+   in its lane while its listeners run, a throw in a reconcile that
+   stalls a context, `close()` that is memoized for good, `flush()` that
+   drops a custom schedule, and the Node 26 requirement that the package
+   did not declare.
 
-The item, waiting-set, and sharing parts need no change.
+**What is new**, next to `Admitter` and `CallPermit`, which stay as the
+seam (plan step 3):
+
+6. **`createAdmitter`, `MakeCapacity`, `Capacity`, `Cell`, the ranks, the
+   wait policy config, and reservations.**
+7. **`ConcurrencyLimit` is rebuilt on them, and keeps its public shape.**
+   It stays a class that is an admitter, with `runningCount` and
+   `waitingCount`. `waitingCount` comes from the admitter, which knows how
+   many requests wait. `runningCount` comes from `concurrency(n)`, which
+   returns it next to its maker (see "A built-in may return more than the
+   maker"). The monorepo reads the running count of a `p-limit` in one
+   place, to wait until a limit is idle, so a `ConcurrencyLimit` that
+   replaces it needs the getter. Its fast path is checked against the
+   PR's benchmark.
+
+What stays as PR #17 has it:
+
+- **"Not now" never reaches the dispatcher.** A blocked cell makes a
+  request wait in the admitter. Only the wait policy refuses. This keeps
+  PR #17's rule that the dispatcher never retries.
+- **The dispatcher asks twice for a request that waits**: `tryAcquire`,
+  then `acquire`. So the admitter looks up the request's cells twice.
+  This is accepted for now (see "Resolve a context once").
+- **The dispatcher withdraws its newest request** when a context wants
+  fewer calls. Under `fifo()` and `priority()` that is the request with
+  the largest rank. Under `lifo()` it is the one with the smallest. This
+  is accepted: the requests of one context are alike.
+- **The item, waiting-set, and sharing parts.**
+
+**Names.** The admitter's parts follow PR #17's naming rule: a function
+that responds to an event is named `handleX`, and a function that stores a
+listener is named `onX`. So the function that a capacity maker gets is
+`handleCellsChanged`, as a `MakeWaitingSet` gets `handleChanged`, and the
+wait policy option is `waitPolicy`, not `onWait`. A cell is given no
+listener, so its method is `recordWaitingCountChange`, not `handleX`. For
+the terms that are not reused, see "Terms".
+
+**Node 26.** `@zingage/scheduling` needs Node 26, and now says so in its
+`engines`. `adaptive-concurrency` takes it as a peer dependency, so 0.15.0
+needs Node 26 too, and declares it.
 
 ## Where the code lives
 
@@ -1227,7 +1270,15 @@ same repo.
 - **A second release of the same permit.** Ignored, and reported the same
   way. See "Permits and release".
 - **A cell method that throws.** The admitter refuses that request with the
-  error, and keeps serving, so one fault doesn't stall a line.
+  error, and keeps serving, so one fault doesn't stall a line. When
+  `takeRoom` throws for a request's later cell, the admitter has taken the
+  earlier ones already. It releases their permits with `releaseAndIgnore`
+  before it refuses the request.
+- **Code in a cell runs in another call's async context.** A serve runs
+  inside the release that freed the room. So `takeRoom`, for a request
+  that waited, runs in the async context of the call that ended, and not
+  of the request. A capacity must take what it needs from the `context`
+  argument, and must not read async-local state.
 - **A request that leaves a line** (abort, deadline): removed in constant
   time, and taken off the waiting count of the cell that it waited on.
 - **A request that leaves while it has reservations.** The admitter calls
@@ -1244,7 +1295,7 @@ same repo.
 
 | Today | After |
 | --- | --- |
-| `Limiter`, `LimitAllotment` | Kept. `Limiter` is an admitter, and `LimitAllotment` is `CallPermit`. `acquire({ context, signal })` becomes `acquire(context, signal)`. `bypassResolver` is removed: don't call the limiter for such a request. |
+| `Limiter`, `LimitAllotment` | Kept. `Limiter` is an admitter, and `LimitAllotment` is `CallPermit`. `acquire({ context, signal })` becomes `acquire(context, signal)`. `bypassResolver` is removed: don't call the limiter for such a request. The three release methods return nothing, where they returned a promise. `await` on them still works, and `.then` does not. 0.15.0 needs Node 26. |
 | `AcquireStrategy`, `AllotmentReservation` | Replaced by `MakeCapacity`, `Capacity`, and `Cell`. There is no adapter: a custom strategy is rewritten as a capacity maker. The monorepo's `PriorityRedisTokenBucketStrategy` is one. |
 | `SemaphoreStrategy`, `PartitionedStrategy` | `adaptiveConcurrency()`, without and with `partitions`. |
 | `RedisTokenBucketStrategy` (`inner`, `appliesTo`) | `redisBucket()` in the `capacities` list. |
@@ -1261,24 +1312,28 @@ rebuilt on it. 0.15.0 then ships the rebuild with the fixes already on main
 then, npm users stay on 0.14.0, which still has the head-of-line blocking
 and starvation bugs.
 
-1. **Benchmarks.** In both repos: acquire and release with free capacity,
+1. **PR #17's own changes**, in PR #17: the `CallPermit` release shape,
+   the `tryAcquire` wording, the "permit means started" rule, `keyOf`,
+   and the five review fixes. See "Changes to the scheduling
+   abstractions". Then PR #17 can merge.
+2. **Benchmarks.** In both repos: acquire and release with free capacity,
    and with a queue, for a plain limit, partitions, and a fake remote
    bucket. Also one case for two splits that cross, under load: how long
    the crossing requests wait, and how many time out. Record today's
-   numbers.
-2. **The core** in `@zingage/scheduling`: `MakeCapacity`, `Capacity`, `Cell`,
-   `createAdmitter`, `concurrency`, `fifo`, the `waitPolicy` config's
-   `maxWaiting` and `timeoutMs`, and the narrower `tryAcquire` rule.
-   Rebuild `ConcurrencyLimit`. Test the admitter against a model, as PR
-   #17 does (see "The model-based test" below).
-3. **Adaptive capacity.** `adaptiveConcurrency` with partitions, and
+   numbers. This step does not depend on step 1.
+3. **The core** in `@zingage/scheduling`: `MakeCapacity`, `Capacity`,
+   `Cell`, `createAdmitter`, `concurrency`, `fifo`, and the `waitPolicy`
+   config's `maxWaiting` and `timeoutMs`. Rebuild `ConcurrencyLimit`.
+   Test the admitter against a model, as PR #17 does (see "The
+   model-based test" below).
+4. **Adaptive capacity.** `adaptiveConcurrency` with partitions, and
    `Limiter` on `createAdmitter`. Bring the tests forward.
-4. **Reservations.** The `reservations` option, in the admitter and in the model. Run
-   the crossing-splits benchmark with and without it, and choose the
-   defaults from the numbers.
-5. **Time and leases.** `tokenBucket`, `leased`, and
-   `redisBucket` with the changed script.
-6. **Policies.** `lifo`, `priority`, and `delayedRefusals`.
+5. **Reservations.** The `reservations` option, in the admitter and in the
+   model. Run the crossing-splits benchmark with and without it, and
+   choose the defaults from the numbers.
+6. **Time and leases.** `tokenBucket`, `leased`, and `redisBucket` with
+   the changed script.
+7. **Policies.** `lifo`, `priority`, and `delayedRefusals`.
 
 **The model-based test.** The model is the reference implementation from
 "The rule". It shares no code with the admitter's lines.
@@ -1294,7 +1349,7 @@ and starvation bugs.
 - **Time.** The test uses a fake clock for timeouts, ranks, and the
   timers of time-based capacities. A late timer is one of its events.
 
-The model test comes with step 2. There its capacities are plain limits
+The model test comes with step 3. There its capacities are plain limits
 and a test capacity whose cells share room, several to a list. It grows
 with each later step: partitions with shares and bursting, time-based
 cells, and new ranks are added to its generators as they are built.
@@ -1392,7 +1447,7 @@ Earlier drafts had these parts. All were dropped:
    does a permit. If the capacity dropped such a cell, `cellOf` would make
    a second cell for the same key. How does a capacity learn that no line
    and no permit refers to a cell? This must be answered before
-   `redisBucket` is used with many keys (plan step 4).
+   `redisBucket` is used with many keys (plan step 6).
 4. **Per-item cost.** A capacity that charges per item can't know a call's
    size when the permit is granted. It could take room for a full batch and
    give back the rest when the call binds, through an optional
