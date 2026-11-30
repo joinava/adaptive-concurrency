@@ -435,9 +435,8 @@ the first blocked cell is the one the line waits on.
 often first, so that a line rarely has to move. The order also decides
 which cell hears of a request, because a request counts only in the
 waiting count of the cell that blocks it. So a remote bucket that comes
-after a limit does not hear of a request while the limit blocks it. Unless
-the bucket fetches ahead (see "Remote capacities: leases"), it starts to
-fetch only when the request reaches it.
+after a limit does not hear of a request while the limit blocks it, and
+starts to fetch only when the request reaches it.
 
 For the index to give the rule's answer, the admitter keeps this true at
 all times:
@@ -825,12 +824,13 @@ locally:
 A wait on a remote cell never fails a request. Only the wait policy's
 timeout and the caller's signal end a wait.
 
-**Fetching ahead.** By default a cell fetches only what its waiting count
+**No fetching ahead, for now.** A cell fetches only what its waiting count
 says, so the behavior across processes matches today's: one token per
-call, taken from Redis before the call starts. A capacity may fetch ahead
-by any rule of its own, for example from its recent rate of takes, so that
-a busy cell admits without a round trip. That leaves tokens in idle
-processes for a while, so it is an option, and off by default.
+call, taken from Redis before the call starts. The interface does not
+stop a capacity from fetching ahead by a rule of its own, for example
+from its recent rate of takes, so that a busy cell admits without a round
+trip. That leaves tokens in idle processes for a while. The built-in
+capacities have no such option yet.
 
 A helper, `leased({ fetch, giveBack })`, holds this logic, so each remote
 capacity only supplies its two remote calls.
@@ -1112,9 +1112,9 @@ Earlier drafts had these parts. All were dropped:
 ## Open questions
 
 1. **Leases.** How long an unused token stays before it is given back. How
-   long the bucket fails open, and how it tries again. Which fetch-ahead
-   rule, if any, the Redis bucket should have by default (see "Remote
-   capacities: leases").
+   long the bucket fails open, and how it tries again. Whether the Redis
+   bucket should get an option to fetch ahead (see "Remote capacities:
+   leases").
 2. **The Redis script.** Granting up to `n` tokens changes the script that
    running processes share. Is a rolling deploy with both scripts safe? Not
    checked yet.
