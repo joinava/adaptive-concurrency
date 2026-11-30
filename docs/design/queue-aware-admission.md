@@ -237,8 +237,6 @@ the admitter asks again, and the cell may give `0`, a later time, or
 `Infinity`. A capacity could set its own timer and signal instead. The
 interface has times because:
 
-- a time is information: the wait policy can refuse at once when the time
-  is after the request's deadline, and a refusal can carry a `retryAfter`;
 - the admitter has one timer for all its cells, on one injectable clock;
 - a local token bucket needs no timer and never signals: its answer is a
   function of `now`.
@@ -735,15 +733,20 @@ function of the context gives each request its own timeout, as today's
 **Refusals.** A request is refused in two ways:
 
 - **On arrival**, when it can't start and may not wait: its line is full,
-  the admitter is full, or the blocking cell answered a time that is after
-  the request's timeout. In the last case the refusal carries a
-  `retryAfter` from that time.
+  or the admitter is full.
 - **After a wait**, when its timeout passes.
 
 The admitter makes the refusal's error, which says which of these it was.
 A refused request resolves `acquire` with `{ ok: false, error }`. For a
 dispatcher, that is PR #17's refusal: the waiting set cancels one call's
 items.
+
+A cell's time plays no part in a refusal. A request that is blocked by a
+cell whose time is after the request's timeout still waits, and is refused
+when the timeout passes. Refusing it on arrival, with a `retryAfter`, is
+left out: the cell's time says when the cell next has room, and not when
+this request would get it, so with requests ahead in the line the check
+would be wrong.
 
 **`delayedRefusals`** holds back a refusal on arrival for `delayMs`, as
 backpressure on a caller that would retry at once. It is today's
