@@ -198,15 +198,27 @@ type Cell<Context> = {
    * The caller must release the returned permit exactly once. The cell
    * may rely on that, and need not guard against a second release.
    *
-   * The call starts at `now`, unless the admitter took the cell to hold
-   * it. Then the admitter calls the permit's `recordStarted` when the
-   * call starts. A cell that measures a call's latency needs that
-   * method. See "Holds".
+   * The call starts at `now`. A cell may measure the call's latency from
+   * it.
    */
-  take(
-    context: Context,
-    now: number,
-  ): CallPermit & { recordStarted?(now: number): void };
+  take(context: Context, now: number): CallPermit;
+
+  /**
+   * Optional. Takes room for a call that has not started, so that the
+   * admitter can hold the cell for a request. The caller must have got
+   * `true` from `hasRoom` in the same synchronous step. The caller then
+   * calls exactly one of the two functions, once:
+   * - `start(now)`: the call starts now. It returns the call's permit,
+   *   as `take` would.
+   * - `giveBack()`: the call never started. The room is free again, and
+   *   the cell records no call.
+   *
+   * A cell without this method can't be held. See "Holds".
+   */
+  hold?(context: Context): {
+    start(now: number): CallPermit;
+    giveBack(): void;
+  };
 
   /**
    * Optional. Tells the cell that its waiting count went up or down by
@@ -606,6 +618,12 @@ There are two permits for each call, of the same type:
   always grants its own permit, whatever the number of cells, and keeps
   the cell permits.
 
+**A permit means that the call has started.** A cell counts the call, and
+may measure its latency, from the `take`. So whoever gets a permit starts
+the call at once. If it will start nothing after all, it releases the
+permit at once with `releaseAndIgnore`. Room for a call that has not
+started is a hold, and only the admitter makes one (see "Holds").
+
 **A second release.** The rule differs between the two permits:
 
 - **The admitter's permit ignores it.** The first release counts, and
@@ -916,19 +934,30 @@ request holds cells waits on its blocking cell like any other line, and
 step 3 of a serve skips the cells that the request holds. `tryAcquire`
 returns `undefined` when a claim stops its request.
 
-**The cell's permit while it is held.**
+**How a cell is held.** `take` means that a call starts now. A hold is
+room for a call that may never start, so it has its own method, the
+optional `Cell.hold`:
 
-- The admitter takes the cell with `take`, as for a call, and keeps the
-  permit.
-- When the request starts, the admitter calls the permit's
-  `recordStarted`, so that a cell that measures latency counts from the
-  start of the call, and not from the start of the hold.
-- When the request leaves, the admitter gives the room back with
-  `releaseAndIgnore`. That signals, so the room goes to the requests that
+- The admitter calls `hold` to take the room. The held room counts
+  against the cell's room, as a running call does.
+- When the request starts, the admitter calls `start(now)`, and gets the
+  call's permit. A cell that measures latency counts from here, and not
+  from the start of the hold.
+- When the request leaves, the admitter calls `giveBack()`. The cell
+  records no call, so a hold that ends this way leaves no trace in its
+  metrics. The capacity signals, so the room goes to the requests that
   wait. This is the one undo in the design.
-- A held cell counts as in flight in its capacity.
 - A request that holds cells and waits on B is in B's waiting count, as
   any request that waits on B is.
+- A cell without `hold` can't be held. If a request has a claim on such a
+  cell, it holds nothing, and its claims stop no one. `concurrency` and
+  `adaptiveConcurrency` have the method. A remote bucket needs none when
+  it is last in the list.
+
+This is a small form of today's `AllotmentReservation`, with `start` for
+`commit` and `giveBack` for `cancel`. Today every acquire goes through a
+reservation. Here only a hold does: a request that starts at once is
+checked first and then taken, with nothing to cancel.
 
 **The order of the list, with holds.** A request holds the earlier cells
 of the list while it waits on a later one. So put first the cells that
@@ -1164,7 +1193,7 @@ same repo.
 - **A request that leaves a line** (abort, deadline): removed in constant
   time, and taken off the waiting count of the cell that it waited on.
 - **A request that leaves while it holds cells.** The admitter gives each
-  held cell back with `releaseAndIgnore`, and serves the cells that the
+  held cell back with `giveBack`, and serves the cells that the
   capacities then name.
 - **A context whose cells change.** `cellOf` runs once, when the request
   joins. A permit keeps its own state, so its release is unaffected.
@@ -1255,7 +1284,8 @@ Tests to bring forward:
   not first for its blocking cell does not hold; a request that leaves
   gives its held cells back, and the room goes to the next request; a
   cell with `maxHeldPerCell` holds takes no more; a held cell's latency
-  counts from `recordStarted`; with two splits that cross, no request is
+  counts from `start`, and a hold that is given back records no call; a
+  claim on a cell without `hold` stops no one; with two splits that cross, no request is
   passed by a request more than `maxRankGap` behind it once it is first
   for its blocking cell.
 
