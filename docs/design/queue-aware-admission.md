@@ -537,8 +537,9 @@ keeps:
 (With the `reservations` option, its first request may have reservations on
 cells that come before the one it waits on.) This is an index, and not part
 of the rule. A line with a blocked cell can't start, whatever its other
-cells answer. So the admitter files the line under one cell that blocks it,
-and does not look at the line again until that cell changes. The list of
+cells answer. So the admitter records one cell that blocks the line:
+the cell that the line *waits on*. It does not look at the line again
+until that cell changes. The list of
 capacities is checked in order, and the first blocked cell is the one the
 line waits on.
 
