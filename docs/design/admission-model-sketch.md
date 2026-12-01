@@ -1,0 +1,211 @@
+# Admission model: a sketch
+
+Status: a sketch for discussion. Nothing here is decided. It records a
+reframing of [queue-aware-admission.md](./queue-aware-admission.md), which
+stays the plan of record until this sketch replaces parts of it.
+
+## Why reframe
+
+The current design gives each request one number (its rank) and one set of
+cells. Three things do not fit that model.
+
+1. **One number has two jobs.** The monorepo's partitions use one label for
+   how soon work must start and for how much the work matters. Those two
+   properties disagree. Bulk refreshes can wait, but the data matters.
+   Interactive reads cannot wait, but we send more of them than the vendor
+   allows, so some must be dropped.
+2. **Rank arrives too late.** The admitter assigns the rank. The waiting set
+   builds batches before that, so it cannot put urgent items into earlier
+   batches.
+3. **Cells differ in kind.** A limit that one process owns and estimates can
+   be passed for a short time. A vendor limit, or a limit that processes
+   share, cannot. The current design treats both the same.
+
+## What an item carries
+
+An item has four properties. The code that submits the work sets them. They
+travel with the item through batching and admission.
+
+| Property | What it is | What uses it |
+| --- | --- | --- |
+| Due time | The time by which the work should start. | Order. |
+| Tolerance | The fixed wait that this type of work accepts. | Headroom. |
+| Importance | A level from a small shared list. | Floors and shedding. |
+| Identity | A key for "the same work". | Sharing. |
+
+- **Due time is the rank.** The item with the earliest due time goes first.
+  For an interactive read, the due time is the submit time plus the
+  tolerance. For a periodic refresh, it is the last completion time plus
+  the freshness target. All due times are in milliseconds, so different
+  types of work compare directly.
+- **Tolerance does not change while an item waits.** A refresh that is one
+  hour late has an early due time, but its tolerance is still long. That
+  is why tolerance, not due time, gives access to headroom.
+- **Importance has few levels.** The SRE book uses four. DAGOR uses a few
+  tens. Each level must mean the same thing in every process.
+- **There is no free-form class.** A label would be necessary only to
+  separate two types of work that have the same tolerance and importance.
+  Nothing needs that today.
+
+## One pool for each capacity
+
+Each capacity has one pool. An item does not select a cell of the capacity
+in advance. The pool's rules decide which part of its room an item can
+use.
+
+A pool reserves room in two ways.
+
+| Reserved room | Purpose | Who can use it |
+| --- | --- | --- |
+| Headroom | Keeps a unit free, so that short-tolerance work does not wait for a long call to end. | Work with a tolerance below a set value. |
+| Floor | Guarantees that urgent traffic cannot take all the room from work that must happen. | Work at or above an importance level. |
+
+Today's `PartitionedStrategy` gives both from one label: the 60% share is
+headroom for latency-sensitive work, and the two 20% shares are floors.
+Burst caps (`maxBurstMultiplier`) are a rough form of headroom.
+
+### How a pool enforces its rules
+
+The enforcement depends on the type of limit.
+
+- **An owned, estimated limit** (the adaptive concurrency limit) can let a
+  floor pass the limit for a short time. Latency feedback corrects the
+  limit. `PartitionedStrategy` does this today.
+- **A hard limit** (a vendor bucket, or a bucket that processes share)
+  cannot be passed, because the result is a 429. The pool must hold room
+  back.
+
+This is the owned-or-shared distinction. It is a property of the pool, not
+of the item.
+
+## Shedding
+
+A pool is overloaded when work arrives faster than the pool can start it
+for a sustained time. Earliest-due-first order fails in that state: late
+work goes first and makes on-time work late. So the pool sheds work, and
+importance decides which work.
+
+### Shed on arrival
+
+When a pool is overloaded, it sets a threshold. The pool refuses an item
+below the threshold at once. The item does not wait and then time out.
+
+- A refusal on arrival costs less than a wait that ends in a timeout.
+- The submitter learns sooner and can act: skip this refresh cycle, or
+  show an error.
+- The rule is the one from the SRE book and DAGOR: refuse a level only
+  when all lower levels are already refused.
+
+DAGOR finds the threshold from a histogram of recent work by level. Each
+window it admits 5% less when overloaded and 1% more when not. A pool can
+do the same with the items that it sees. A shared pool can return its
+threshold with each answer, so each process refuses locally.
+
+### Shed whole units of work
+
+Within one importance level, the pool does not shed by arrival order. It
+sheds by a hash of the unit of work that the item belongs to, for example
+the Temporal run.
+
+- One run can make thousands of vendor calls. If each call is shed
+  independently, almost no run completes, and each failed run can retry
+  the whole activity.
+- With a hash, the pool sheds all the calls of some runs and none of the
+  calls of the others. The runs that are admitted complete.
+- DAGOR does this with a hash of the user ID. It changes the hash each
+  hour so that the same users are not always shed. We would change it at
+  an interval longer than a run.
+
+The threshold is therefore a pair: an importance level, and a hash value
+within that level.
+
+## The seam between the dispatcher and the admitter
+
+Because rank belongs to the item, the waiting set computes it:
+
+```ts
+// On the waiting set. The default is the submit time.
+rankOf?: (input: Input, submittedAt: number) => number;
+```
+
+The waiting set can then put the most urgent items of a lane into the
+earliest batch. The dispatcher tells the admitter what each lane wants,
+with ranks:
+
+```ts
+type Admitter<Context> = {
+  tryAcquire(context: Context, rank?: number): CallPermit | undefined;
+  acquire(
+    context: Context,
+    signal?: AbortSignal,
+    rank?: number,
+  ): Promise<AdmissionResult>;
+  open(
+    context: Context,
+    handleAnswered: () => void,
+  ): {
+    // Replaces the lane's whole list of wanted calls.
+    setWanted(ranks: readonly number[]): void;
+    takeAnswers(report: (answer: AdmissionResult) => void): void;
+  };
+};
+```
+
+A batch takes the rank of its most urgent member. The sketch does not yet
+say how tolerance and importance cross this seam. A batch that mixes
+importance levels needs a rule.
+
+## Reservations across pools
+
+A call that needs room in two pools still has the problem of the current
+design: it can hold room in one pool while it waits for the other. The
+reframing changes the options.
+
+- **In an owned pool, a claim is enough.** A claim sets no room aside. It
+  blocks only the requests behind its owner. A more urgent request can
+  still take the room. Kubernetes `nominatedNodeName` works this way.
+- **In a hard or shared pool, the pool holds the reservation,** because
+  only the pool sees all processes. A more urgent request can take a
+  reservation from a less urgent one.
+
+The rules for "blocking cell" and list order in the current design are not
+settled. A simulation of shared buckets and vendor 429s is in progress and
+will inform them.
+
+## Relation to prior art
+
+| Piece | Closest precedent |
+| --- | --- |
+| Importance, set once and carried with the work | SRE criticality; DAGOR business priority |
+| Threshold shedding on arrival | SRE book chapter 21; DAGOR |
+| Consistent shedding by hash | DAGOR user priority |
+| Floor | dmClock reservation; `PartitionedStrategy` share |
+| Headroom | Trunk reservation (guard channels) |
+| Due time for order, a separate value for what to drop | Real-time scheduling under overload |
+| Shares with borrowing, by one label | Kubernetes API Priority and Fairness; `PartitionedStrategy` |
+
+The SRE book has one axis: its lowest level is work that can wait. That is
+sufficient when shed work can retry later against capacity that recovers.
+A vendor limit does not grow, so sustained overload is a normal state for
+us, and we need the second axis.
+
+No source that we read keys headroom by tolerance and floors by importance
+in one pool, or does so on the client side of a vendor limit.
+
+## Open points
+
+1. **Sharing.** Two submissions of the same work can have different due
+   times. One option: the identity excludes the due time, and the linked
+   items race, so the call that starts first serves both. How this works
+   with batching is not clear.
+2. **Retries.** The model has no retry budget. See the discussion of SRE
+   retry budgets.
+3. **Numbers that compare across processes.** Due times compare if every
+   submitter derives them the same way. Importance levels need one shared
+   list.
+4. **How to detect overload** for a pool that has no latency signal, such
+   as a token bucket.
+5. **Batches** that mix importance levels or tolerances.
+6. **Fallback** when a shared pool cannot be reached: open, or a bounded
+   local limit.
+7. **Migration** from partition names to tolerance and importance.
