@@ -23,7 +23,7 @@ cells. Three things do not fit that model.
 
 ## What an item carries
 
-An item has four properties. The code that submits the work sets them. They
+An item has five properties. The code that submits the work sets them. They
 travel with the item through batching and admission.
 
 | Property | What it is | What uses it |
@@ -32,6 +32,7 @@ travel with the item through batching and admission.
 | Tolerance | The fixed wait that this type of work accepts. | Order, through the due time. Headroom. |
 | Importance | A level from a small shared list. | Floors and shedding. |
 | Identity | A key for "the same work". | Sharing. |
+| Unit of work | A key for the calls that must all succeed together. | Which work to shed inside one importance level. |
 
 - **The due time is the rank.** The due time is the reference time plus
   the tolerance. The item with the earliest due time goes first. All due
@@ -58,6 +59,10 @@ travel with the item through batching and admission.
   needs this today.
 - **Importance has few levels.** The SRE book uses four. DAGOR uses a few
   tens. Each level must mean the same thing in every process.
+- **The unit of work is not the identity.** Identity says that two
+  submissions are the same work. The unit of work says that different
+  calls belong together. The thousand calls of one run have a thousand
+  identities and one unit of work. See "Shed whole units of work".
 - **There is no free-form class.** A label would be necessary only to
   separate two types of work that have the same tolerance and importance.
   Nothing needs that today.
@@ -142,6 +147,80 @@ the Temporal run.
 The threshold is therefore a pair: an importance level, and a hash value
 within that level.
 
+The item carries the unit of work as a key. The pool cannot infer it,
+because the pool sees single calls.
+
+- **The submitter supplies the key.** For a background run it is the
+  Temporal workflow ID. For calls made for a user request it is the
+  request ID. An item with no key is its own unit.
+- **The pool computes the hash,** from the key and a salt that the pool
+  owns. All processes then use the same salt, and the pool can change it.
+- **A retry keeps its key.** With a new key for each attempt, a shed run
+  could retry until its hash passes the threshold. The workflow ID stays
+  the same across activity retries. The run ID and the attempt ID do not.
+
+### Shedding and batches
+
+One vendor call can serve several items. The threshold applies to items,
+but the pool admits calls. So a batch needs rules for three questions.
+
+**1. Is the check on the item or on the call?**
+
+Example: a lane holds items from run X (above the threshold) and run Y
+(below it). One call can carry 50 items.
+
+- A check on the call must give the call one value. If the call takes the
+  value of its best member, the items of run Y start with those of run X.
+  The same occurs for importance: one high item carries 49 low items.
+- A check on each item refuses the items of run Y before the batch forms.
+  The call carries only items that passed.
+
+The sketch checks each item. The check runs when the item arrives at the
+waiting set, before it joins a batch. This needs the threshold of each
+pool that the item's lane draws on, so the admitter must give the
+dispatcher a way to ask.
+
+**2. Can a refused item ride in a call that starts anyway?**
+
+This depends on what a call costs the vendor.
+
+- If the cost is for each call, a call with 30 items costs the same as a
+  call with 50. To refuse 20 items that could fill it saves nothing. The
+  better rule is: an item below the threshold cannot cause a call, but it
+  can fill spare room in a call that an admitted item caused.
+- If the cost is for each item, a ride is not free, and the item stays
+  refused.
+
+A ride has two costs even when the vendor cost is for each call. A larger
+call can take longer, so it holds its room longer. And a run that is shed
+gets some of its calls done but not all, which has value only if each
+result is useful alone (a cache entry is; one page of a report is not).
+
+The sketch starts without rides. Rides are a later addition for pools
+where the cost is for each call.
+
+**3. What does a mixed call tell the pool?**
+
+A call that carries items of different tolerance and importance still
+asks the pool for room once.
+
+- Rank: the call takes the due time of its most urgent item.
+- Headroom: if one short-tolerance item lets the call use headroom, 49
+  long-tolerance items use it too, and make the call slower.
+- Floors: if the call counts under the floor of its most important item,
+  less important items use that floor.
+
+The Linux block layer avoids this: it does not merge requests of
+different I/O priority. The equivalent here is that a lane holds one
+tolerance class and one importance level, so a call has one value of
+each. The cost is smaller batches. The monorepo already collapses
+in-flight work for each workload separately, so this would not make its
+batches smaller than they are today.
+
+The sketch takes that rule: `groupOf` includes the tolerance class and
+the importance level. Only the due time and the unit of work differ
+inside a lane.
+
 ## The seam between the dispatcher and the admitter
 
 Because rank belongs to the item, the waiting set computes it:
@@ -178,9 +257,10 @@ type Admitter<Context> = {
 };
 ```
 
-A batch takes the rank of its most urgent member. The sketch does not yet
-say how tolerance and importance cross this seam. A batch that mixes
-importance levels needs a rule.
+A batch takes the rank of its most urgent member. A lane holds one
+tolerance class and one importance level (see "Shedding and batches"), so
+those two values can belong to the handle that `open` returns. The sketch
+does not yet show that.
 
 ## Reservations across pools
 
@@ -196,8 +276,10 @@ reframing changes the options.
   reservation from a less urgent one.
 
 The rules for "blocking cell" and list order in the current design are not
-settled. A simulation of shared buckets and vendor 429s is in progress and
-will inform them.
+settled. A simulation of shared buckets and vendor 429s found that no
+reservation rule is best in all cases, and that a more urgent request
+taking a reservation made no measurable difference. One decision came out
+of it: which waiting requests may fetch a token from a shared bucket.
 
 ## Relation to prior art
 
@@ -232,7 +314,8 @@ in one pool, or does so on the client side of a vendor limit.
    list.
 4. **How to detect overload** for a pool that has no latency signal, such
    as a token bucket.
-5. **Batches** that mix importance levels or tolerances.
+5. **Rides.** Whether an item below the threshold can fill spare room in
+   a call, for pools where the cost is for each call.
 6. **Fallback** when a shared pool cannot be reached: open, or a bounded
    local limit.
 7. **Migration** from partition names to tolerance and importance.
