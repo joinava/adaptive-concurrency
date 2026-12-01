@@ -28,19 +28,34 @@ travel with the item through batching and admission.
 
 | Property | What it is | What uses it |
 | --- | --- | --- |
-| Due time | The time by which the work should start. | Order. |
-| Tolerance | The fixed wait that this type of work accepts. | Headroom. |
+| Reference time | The time from which the tolerance counts. The default is the submit time. | Order, through the due time. |
+| Tolerance | The fixed wait that this type of work accepts. | Order, through the due time. Headroom. |
 | Importance | A level from a small shared list. | Floors and shedding. |
 | Identity | A key for "the same work". | Sharing. |
 
-- **Due time is the rank.** The item with the earliest due time goes first.
-  For an interactive read, the due time is the submit time plus the
-  tolerance. For a periodic refresh, it is the last completion time plus
-  the freshness target. All due times are in milliseconds, so different
-  types of work compare directly.
+- **The due time is the rank.** The due time is the reference time plus
+  the tolerance. The item with the earliest due time goes first. All due
+  times are in milliseconds, so different types of work compare directly.
+  Real-time scheduling uses the same primitives: a release time and a
+  relative deadline give the absolute deadline.
+- **Most submitters state only a tolerance.** The reference time is then
+  the submit time. Four cases set an earlier reference time:
+  - A retry uses the time of the first attempt.
+  - A call made for a user request uses the time of that request.
+  - Shared work uses the earliest of the linked submissions.
+  - Periodic work uses the time of the last success. Its tolerance is the
+    freshness target.
+- **Periodic work needs the last success time.** With the submit time,
+  each firing of a schedule starts a new clock. A refresh that has failed
+  for three hours then ranks the same as one that succeeded 15 minutes
+  ago. The submitter must keep the last success time for each unit of
+  periodic work.
 - **Tolerance does not change while an item waits.** A refresh that is one
   hour late has an early due time, but its tolerance is still long. That
   is why tolerance, not due time, gives access to headroom.
+- **A fixed external deadline does not fit.** For work such as "sync
+  before the 9:00 shift", the due time is the primitive. No known work
+  needs this today.
 - **Importance has few levels.** The SRE book uses four. DAGOR uses a few
   tens. Each level must mean the same thing in every process.
 - **There is no free-form class.** A label would be necessary only to
@@ -135,6 +150,10 @@ Because rank belongs to the item, the waiting set computes it:
 // On the waiting set. The default is the submit time.
 rankOf?: (input: Input, submittedAt: number) => number;
 ```
+
+The rank is the due time. A submitter that states a tolerance, and
+optionally a reference time, does not write this function. How the item
+carries those two values is not yet designed.
 
 The waiting set can then put the most urgent items of a lane into the
 earliest batch. The dispatcher tells the admitter what each lane wants,
