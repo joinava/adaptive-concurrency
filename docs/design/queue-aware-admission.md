@@ -1060,8 +1060,8 @@ method, the optional `Cell.reserveRoom`:
   any request that waits on B is.
 - A cell without `reserveRoom` can't be reserved. If a request has a claim
   on such a cell, it reserves nothing, and its claims stop no one.
-  `concurrency` and `adaptiveConcurrency` have the method. A remote bucket
-  needs none when it is last in the list.
+  Every built-in capacity has the method. A remote bucket reserves a
+  token that it has locally (see "Remote capacities: leases").
 
 This is a small form of today's `AllotmentReservation`, with `start` for
 `commit` and `release` for `cancel`. Today every acquire goes through a
@@ -1072,9 +1072,16 @@ once is checked first and then taken, with nothing to cancel.
 cells of the list while it waits on a later one. So put first the cells that
 cost least to leave unused, and last the ones that are shared most widely. A
 local limit comes before a remote bucket. Then a request reserves a local
-slot while it waits for a token, and never keeps a token while it waits for
-a slot. That keeps tokens from standing outside their bucket, where they
-would let the bucket refill behind them.
+slot while it waits for a token, and does not keep a token while it waits
+for a slot.
+
+With two remote buckets, the first is not last, so a request can reserve
+one of its tokens while it waits on the second. A reserved token stands
+outside its bucket, and the bucket refills behind it. So more calls can
+start at once than the bucket's size, by the number of reserved tokens.
+`maxReservedPerCell` bounds that: with the default of 1, it is one token
+for each cell, in each process. Put first the bucket whose tokens cost
+least to keep.
 
 **What remains.**
 
@@ -1108,6 +1115,11 @@ locally:
   and the cell has room for a short time. Then it tries the remote again.
 - A token with no taker stays for the next request of the cell. Tokens
   that nobody uses for a while are given back.
+- A leased cell has `reserveRoom`. It sets aside one token that the cell
+  has locally, and never starts a fetch: the admitter reserves only a
+  cell that has room. `start` uses the token for the call. `release` puts
+  it back with the cell's local tokens. A reserved token is not given
+  back to the remote while it is reserved.
 
 A wait on a remote cell never fails a request. Only the wait policy's
 timeout and the caller's signal end a wait.
