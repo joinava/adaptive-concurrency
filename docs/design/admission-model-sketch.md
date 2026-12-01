@@ -29,7 +29,7 @@ travel with the item through batching and admission.
 | Property | What it is | What uses it |
 | --- | --- | --- |
 | Reference time | The time from which the tolerance counts. The default is the submit time. | Order, through the due time. |
-| Tolerance | The fixed wait that this type of work accepts. | Order, through the due time. Headroom. |
+| Tolerance | The fixed wait that this type of work accepts, in milliseconds. | Order, through the due time. Its class: headroom and lanes. |
 | Importance | A level from a small shared list. | Floors and shedding. |
 | Identity | A key for "the same work". | Sharing. |
 | Unit of work | A key for the calls that must all succeed together. | Which work to shed inside one importance level. |
@@ -53,10 +53,57 @@ travel with the item through batching and admission.
   periodic work.
 - **Tolerance does not change while an item waits.** A refresh that is one
   hour late has an early due time, but its tolerance is still long. That
-  is why tolerance, not due time, gives access to headroom.
+  is why the tolerance class, not the due time, gives access to headroom.
+- **Tolerance has a value and a class.** The value is continuous and sets
+  the due time: a 15-minute refresh and a 60-minute refresh order
+  correctly. The class comes from the value by fixed boundaries. Headroom
+  and lanes use the class, because they divide room and batches, and a
+  division needs few parts. See "Tolerance classes".
 - **A fixed external deadline does not fit.** For work such as "sync
   before the 9:00 shift", the due time is the primitive. No known work
   needs this today.
+### Tolerance classes
+
+The submitter states the tolerance in milliseconds. It does not name a
+class. The class follows from one shared list of boundaries, so the value
+and the class cannot disagree.
+
+A first proposal, taken from the three partitions that the monorepo has
+today:
+
+| Class | Tolerance | Who waits | Today's partition (backlog wait, deadline) |
+| --- | --- | --- | --- |
+| Interactive | Up to 10 s | A person | latency-sensitive (6 s, 20 s) |
+| Prompt | 10 s to 5 min | A workflow step; no person watches | latency-insensitive (4 min, 5 min) |
+| Background | More than 5 min, up to hours | Nothing; the result is used later | bulk-batch (10 min, 25 min) |
+
+- **The spacing is geometric.** Each boundary is about 30 times the one
+  before. Work whose tolerances differ by less than that can share room
+  and batches without harm.
+- **Three classes, four at most.** Each class splits lanes, so batches
+  get smaller. Each class that has headroom keeps room idle.
+- **Headroom names a class.** A pool's rule is "this share is held for
+  the interactive class", not "for tolerance below 8,500 ms".
+- **The boundaries are shared,** like the importance levels. A shared
+  pool and all its processes must agree on them.
+
+Prior systems follow the same pattern: a continuous time for order, and a
+few classes where a mechanism divides a resource.
+
+- Mobile networks define traffic classes by a delay budget for each
+  class, in steps such as 50 ms, 100 ms, 150 ms and 300 ms.
+- The Linux `mq-deadline` I/O scheduler has two classes with a time each:
+  reads expire after 500 ms and writes after 5 s.
+- A common practice for job queues is to name each queue by its latency
+  target, such as "within 30 seconds", "within 5 minutes" and "within 1
+  hour".
+- Rate-monotonic scheduling with few priority levels groups task periods
+  on a geometric grid.
+
+These are from memory and are not verified against sources.
+
+### Importance and the rest
+
 - **Importance has few levels.** The SRE book uses four. DAGOR uses a few
   tens. Each level must mean the same thing in every process.
 - **The unit of work is not the identity.** Identity says that two
@@ -77,7 +124,7 @@ A pool reserves room in two ways.
 
 | Reserved room | Purpose | Who can use it |
 | --- | --- | --- |
-| Headroom | Keeps a unit free, so that short-tolerance work does not wait for a long call to end. | Work with a tolerance below a set value. |
+| Headroom | Keeps a unit free, so that short-tolerance work does not wait for a long call to end. | Work in a named tolerance class. |
 | Floor | Guarantees that urgent traffic cannot take all the room from work that must happen. | Work at or above an importance level. |
 
 Today's `PartitionedStrategy` gives both from one label: the 60% share is
