@@ -66,17 +66,25 @@ Burst caps (`maxBurstMultiplier`) are a rough form of headroom.
 
 ### How a pool enforces its rules
 
-The enforcement depends on the type of limit.
+Every limit is hard: a pool never starts a call when it has no room. The
+two kinds of reserved room are enforced differently.
 
-- **An owned, estimated limit** (the adaptive concurrency limit) can let a
-  floor pass the limit for a short time. Latency feedback corrects the
-  limit. `PartitionedStrategy` does this today.
-- **A hard limit** (a vendor bucket, or a bucket that processes share)
-  cannot be passed, because the result is a 429. The pool must hold room
-  back.
+- **Headroom is held back.** The pool keeps that room empty for
+  short-tolerance work. Idle room is the accepted cost.
+- **A floor is enforced by order, when room appears.** Other work can
+  borrow a floor's room while its owner has no demand. When room appears,
+  the pool gives it first to waiting work whose level is under its floor.
+  That work can wait up to one call time. This is acceptable, because work
+  that cannot wait uses headroom.
 
-This is the owned-or-shared distinction. It is a property of the pool, not
-of the item.
+`PartitionedStrategy` lets a partition pass the global limit to reach its
+share. It must, because it answers yes or no without sight of the queue,
+and because its shares also serve work that cannot wait. A pool that
+orders its queue and has separate headroom needs neither.
+
+Pools still differ in who sees the queue. One process sees all the demand
+on a pool that it owns. Only the pool itself sees all the demand on a
+shared pool. See "Reservations across pools".
 
 ## Shedding
 
