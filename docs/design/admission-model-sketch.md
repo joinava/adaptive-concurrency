@@ -285,8 +285,8 @@ depends on the number of items and on the weight of each.
   that come from the class tolerances. A count of records is easier to
   estimate and works if the call time is in proportion to it.
 
-Two settings are functions of the group, because they are facts about the
-vendor operation:
+Two settings belong to the group, because they are facts about the vendor
+operation. See "The group and the priority are objects on the item".
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -334,42 +334,87 @@ needs several units from the second in one request. That case has the
 starvation problems of large requests, and the sketch does not take it
 on: such items do not share calls.
 
-### The group (under consideration)
+### The group and the priority are objects on the item
 
-The group now has several facts attached: `parallelism`, `maxBatchSize`,
-and the operation name that `GroupAwareLimit` uses for its latency
-baselines. There are two ways to attach them.
+```ts
+type Group = {
+  // What groups compare by. The default is the object itself.
+  readonly key?: unknown;
+  readonly operationName?: string;
+  // How many items of one call the vendor processes at a time. Default 1.
+  readonly parallelism?: number;
+  // The most items that the vendor accepts in one call.
+  readonly maxBatchSize?: number;
+};
 
-- **A key and functions of the key.** `groupOf(input)` returns a key, as
-  today. Each fact is one more function: `parallelismOf(group)`,
-  `maxBatchSizeOf(group)`, `operationNameOf(group)`.
-- **A group object.** `groupOf(input)` returns an object that holds the
-  facts as properties. Groups compare by reference, so the same group
-  must always be the same object. That is natural for a fixed list of
-  vendor operations. A group that depends on request data, such as a
-  date, needs a table that returns one object for each key.
+type Priority = {
+  readonly tolerance: number; // milliseconds
+  readonly importance: Importance;
+};
 
-The operation name is a function of the group, not always equal to it.
+class Item<Input, Result> {
+  readonly input: Input;
+  readonly submittedAt: number;
+  readonly group: Group;
+  readonly priority: Priority;
+  // Also: reference time, weight, unit of work, identity.
+}
+```
+
+- **`groupOf(input)` returns a `Group`.** The facts about the vendor
+  operation are its properties. There is no `parallelismOf(group)` or
+  `maxBatchSizeOf(group)`.
+- **The item holds its group.** The group stays reachable after the item
+  starts, for `invoke`, for the published values, and for a sharing
+  layer. The field costs 8 bytes for each item. Measured on Node 22: an
+  object with the six fields of `Item` takes 88 bytes, and 96 bytes with
+  one more reference.
+- **The item holds one `priority` object.** Tolerance and importance are
+  usually the same for all items of one kind of work. So the submitter
+  makes one object for each kind, and each item holds a reference. Lanes
+  do not compare priorities by reference: they use the tolerance class
+  and the importance level, which are values.
+- **The other values stay on each item,** because they differ for each
+  item: the reference time, the weight, the unit of work, and the
+  identity.
+
+#### Groups compare by reference, or by `key`
+
+Groups compare by reference in PR 17 already: the group is a `Map` key.
+For a fixed list of vendor operations, the caller makes each group once,
+and nothing more is necessary.
+
+A group that depends on request data, such as a date, cannot be made
+once. For it, the group has a `key`:
+
+- The waiting set finds the lane by `group.key`, compared as a `Map` key.
+- The first group object with a key becomes the lane's group. A later
+  object with the same key is dropped, and its item holds the lane's
+  object.
+- So the waiting set's own `Map` of lanes is the table that makes one
+  object for each key. No other table exists, and the object lives as
+  long as its lane and its items.
+- Two objects with the same key must hold the same facts. The first one
+  wins. A development check can compare them.
+
+The TC39 composites proposal would let `key` be a composite value that
+`Map` compares by its parts. Until then, `key` is a string or another
+primitive.
+
+This replaces the `keyOf(context)` that PR 17's plan and
+[queue-aware-admission.md](./queue-aware-admission.md) list. That
+function existed so that a context could be an object that holds a
+priority. Now the priority is on the item, and the group has its own
+`key`.
+
+#### The group and the operation name
+
+The operation name is a property of the group, not always equal to it.
 Two items that can share a call are the same operation. Two items of the
 same operation cannot always share a call, for example when each call
 takes one date. Also, a call's time depends on its weight, so one
 operation name covers calls of different sizes. The baseline of
 `GroupAwareLimit` may need the call weight as well as the name.
-
-An item could hold its group directly.
-
-- While an item waits, the group is already reachable at no cost: the
-  item's lane node holds the lane, and the lane holds the group.
-- After the item starts, it drops that link. A field on the item keeps
-  the group reachable, for `invoke`, for the published values, and for a
-  sharing layer.
-- The field costs 8 bytes for each item. Measured on Node 22: an object
-  with the six fields of `Item` takes 88 bytes, and 96 bytes with one
-  more reference. For 100,000 waiting items that is 0.8 MB.
-- Each further value on the item costs the same 8 bytes, or about 24
-  bytes for a number that is not a small integer. Values that are the
-  same for all items of one kind (tolerance, importance) cost less in a
-  shared object than on each item.
 
 ## The seam between the dispatcher and the admitter
 
