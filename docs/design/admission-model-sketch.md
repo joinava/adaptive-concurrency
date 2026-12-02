@@ -54,7 +54,8 @@ An item is admitted by one of two objects.
 
 | On the item | What it is | What uses it |
 | --- | --- | --- |
-| `admitBy` | A reference to a priority or to a unit of work. | All of the above. |
+| `prioritySource` | A reference to a priority or to a unit of work. | All of the above. |
+| Due time | Set once, when the item is made. | Order. |
 | Group | Which items can share one vendor call. | Batches. |
 | Weight | How heavy the item is. | Batches. |
 | Identity | A key for "the same work". | Sharing. |
@@ -416,7 +417,9 @@ class Item<Input, Result> {
   readonly input: Input;
   readonly submittedAt: number;
   readonly group: Group;
-  readonly admitBy: Priority | UnitOfWork;
+  readonly prioritySource: Priority | UnitOfWork;
+  // Set in the constructor, with one test of `prioritySource`.
+  readonly dueTime: number;
   // Also: weight, identity.
 }
 ```
@@ -433,9 +436,13 @@ class Item<Input, Result> {
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
   object with the six fields of `Item` takes 88 bytes, and 96 bytes with
   one more reference.
-- **The item holds `admitBy`.** One reference gives the item its
-  priority, and, for an item of a unit, its key and reference time. The
-  name `admitBy` is not settled.
+- **The item holds `prioritySource`.** One reference gives the item its
+  priority, and, for an item of a unit, its key and reference time.
+- **The item holds its due time.** Neither class can give it: a shared
+  `Priority` does not know an item's submit time. The item's constructor
+  computes it once, with the one test of the type that the design needs.
+  The field costs about 24 bytes for each item, because a time in
+  milliseconds is not a small integer.
 - **A `Priority` is made once for each kind of work.** Every item of
   that kind holds it.
 - **A `UnitOfWork` is made once for each run or request,** by the code
@@ -448,12 +455,11 @@ class Item<Input, Result> {
 - **The key is a value, not the object.** The pool hashes the key to
   decide which units to shed. The hash must be the same in every process
   that makes calls for the unit, and after a retry that makes a new
-  object. An object's identity gives neither. (Not settled: the key could
-  default to the object for a unit that lives in one process and is never
-  made again.)
-- **Code that reads `admitBy` should not test its type.** Both classes
-  can answer the same questions: the tolerance, the importance, the due
-  time for a submit time, and the shed key or none.
+  object. An object's identity gives neither. So the key is a required
+  string.
+- **Other code that reads `prioritySource` does not test its type.** Both
+  classes answer the same questions: the tolerance, the importance, and
+  the shed key or none.
 - **Lines do not compare these objects by reference.** They use the tolerance
   and the importance level, which are values. The shed check uses
   the key.
