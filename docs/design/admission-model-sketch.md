@@ -242,10 +242,10 @@ from the least tolerant item in the call.
    level.** Items of one group with the same pair form calls together, in
    due-time order. The pool sees each call with that class, that level,
    and the earliest due time among its items.
-3. **Each tolerance class has a size limit.** For example: interactive 5,
-   prompt 25, background 100. A limit of 1 means no batching for that
-   class. The limit bounds how long the call runs, and how many items one
-   failure affects when the vendor cannot report partial success.
+3. **Each tolerance class has a weight budget.** The budget bounds how
+   long the call runs, and how many items one failure affects when the
+   vendor cannot report partial success. With the default weight of 1, it
+   is a limit on the number of items. See "Weight".
 4. **Spare room is filled when the call starts.** The fill comes from the
    same group, from items of equal or longer tolerance, in due-time
    order. An item that rides leaves its own queue, so its queue wants
@@ -256,32 +256,57 @@ from the least tolerant item in the call.
    and calls fill. So backpressure from the pool causes more batching,
    with no setting.
 
-### Weight (a proposal, not agreed)
+### Weight
 
-A size limit counts items, but items differ in weight. One heavy
+A count of items is not enough, because items differ in weight. One heavy
 background item can slow an interactive call. Also, a vendor can accept
 more items in one call than it processes in parallel. So the call's time
 depends on the number of items and on the weight of each.
 
-The proposal:
+- **`weightOf(input)`** gives an item's weight. The default is 1. The
+  submitter estimates it from the request, for example the number of
+  records or the days in a date range.
+- **A call has a weight:**
 
-- **`weightOf(input)`** gives an item's weight. The default is 1, which
-  gives the count rule above. The submitter estimates it from the
-  request, for example the number of records or the days in a date range.
-- **Each tolerance class has a weight budget** in place of an item
-  count. The call fills until the sum of weights reaches the budget. This
-  covers the case where the vendor processes items in sequence.
-- **A rider cannot be heavier than the item that caused the call.** This
-  covers the case where the vendor processes items in parallel, so the
-  heaviest item sets the call's time.
-- **An item heavier than the budget goes alone.** A weight of `Infinity`
-  therefore marks an item that must not share a call.
+  ```
+  call weight = heaviest item + (sum of all items ÷ parallelism)
+  ```
+
+  This is the worst case for a vendor that processes `parallelism` items
+  at a time: the heaviest item starts last.
+- **The call weight must stay within the budget of the call's tolerance
+  class.** The rule is the same for every item in the call. A rider has
+  no separate rule: it is held to the budget of the class that caused the
+  call.
+- **An item that alone exceeds the budget goes alone.** A weight of
+  `Infinity` therefore marks an item that must not share a call.
+- **The budget and the weights use one unit.** Expected time alone, in
+  milliseconds, is the most useful unit: the budgets can then be defaults
+  that come from the class tolerances. A count of records is easier to
+  estimate and works if the call time is in proportion to it.
+
+Two settings are functions of the group, because they are facts about the
+vendor operation:
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `parallelism` | How many items of one call the vendor processes at a time. | 1: in sequence. This gives the smallest batches, so a wrong default costs room, not latency. |
+| `maxBatchSize` | The most items that the vendor accepts in one call. A technical limit, apart from weight. | As in PR 17. |
+
+A person sets `parallelism`. To make that possible, the package publishes
+four values for each call: the item count, the weight sum, the heaviest
+weight, and the call time. A plot shows whether the time follows the sum
+or the heaviest item. The same values show whether `weightOf` is a good
+estimate.
 
 Later options, not in the sketch:
 
-- Learn the call time as a function of weight for each group, from the
-  call times that the limiter already measures. Then set the budget from
-  the slack of the least tolerant item.
+- Learn the parallelism, or the whole relation of call time to weight,
+  from those values.
+- A limit on how far riders can raise the call weight, as a fraction of
+  the budget, if riders slow interactive calls too much.
+- A limit on the item count for each class, apart from weight, to bound
+  how many items one failure affects.
 - After a failed batch is split and retried, mark the item that failed
   alone, and send it alone from then on.
 
@@ -289,22 +314,54 @@ Later options, not in the sketch:
 
 If every pool that a call draws on charges for each item, a batch saves
 no room and only couples its items. Such items must not share a call.
+`weightOf` returns `Infinity` for them.
 
-`groupOf` cannot say this today. Its result is the lane's `Map` key and
-also the lane's context. So `undefined` is one more group: all such items
-would share one lane and one call. A unique key for each item would give
-each item its own context, and the admitter finds pools by context.
-
-Two ways to say it:
-
-- A weight of `Infinity`, if the weight proposal is taken.
-- A separate option on the waiting set, such as `canShareCall(input)`.
+`groupOf` cannot say this. Its result is the lane's `Map` key and also
+the lane's context. So `undefined` is one more group: all such items
+would share one lane and one call.
 
 If a call draws on one pool that charges for each call and one that
 charges for each item, a batch still saves room in the first. It then
 needs several units from the second in one request. That case has the
 starvation problems of large requests, and the sketch does not take it
 on: such items do not share calls.
+
+### The group (under consideration)
+
+The group now has several facts attached: `parallelism`, `maxBatchSize`,
+and the operation name that `GroupAwareLimit` uses for its latency
+baselines. There are two ways to attach them.
+
+- **A key and functions of the key.** `groupOf(input)` returns a key, as
+  today. Each fact is one more function: `parallelismOf(group)`,
+  `maxBatchSizeOf(group)`, `operationNameOf(group)`.
+- **A group object.** `groupOf(input)` returns an object that holds the
+  facts as properties. Groups compare by reference, so the same group
+  must always be the same object. That is natural for a fixed list of
+  vendor operations. A group that depends on request data, such as a
+  date, needs a table that returns one object for each key.
+
+The operation name is a function of the group, not always equal to it.
+Two items that can share a call are the same operation. Two items of the
+same operation cannot always share a call, for example when each call
+takes one date. Also, a call's time depends on its weight, so one
+operation name covers calls of different sizes. The baseline of
+`GroupAwareLimit` may need the call weight as well as the name.
+
+An item could hold its group directly.
+
+- While an item waits, the group is already reachable at no cost: the
+  item's lane node holds the lane, and the lane holds the group.
+- After the item starts, it drops that link. A field on the item keeps
+  the group reachable, for `invoke`, for the published values, and for a
+  sharing layer.
+- The field costs 8 bytes for each item. Measured on Node 22: an object
+  with the six fields of `Item` takes 88 bytes, and 96 bytes with one
+  more reference. For 100,000 waiting items that is 0.8 MB.
+- Each further value on the item costs the same 8 bytes, or about 24
+  bytes for a number that is not a small integer. Values that are the
+  same for all items of one kind (tolerance, importance) cost less in a
+  shared object than on each item.
 
 ## The seam between the dispatcher and the admitter
 
