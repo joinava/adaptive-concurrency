@@ -209,64 +209,102 @@ because the pool sees single calls.
 ### Shedding and batches
 
 One vendor call can serve several items. The threshold applies to items,
-but the pool admits calls. So a batch needs rules for three questions.
+but the pool admits calls. The sketch checks each item, when it arrives at
+the waiting set and before it joins a batch.
 
-**1. Is the check on the item or on the call?**
+A check on the call would need one value for the call. If the call took
+the value of its best item, one item above the threshold would carry 49
+items below it.
 
-Example: a lane holds items from run X (above the threshold) and run Y
-(below it). One call can carry 50 items.
+The check needs the threshold of each pool that the item draws on, so the
+admitter must give the dispatcher a way to ask.
 
-- A check on the call must give the call one value. If the call takes the
-  value of its best member, the items of run Y start with those of run X.
-  The same occurs for importance: one high item carries 49 low items.
-- A check on each item refuses the items of run Y before the batch forms.
-  The call carries only items that passed.
+## Batches
 
-The sketch checks each item. The check runs when the item arrives at the
-waiting set, before it joins a batch. This needs the threshold of each
-pool that the item's lane draws on, so the admitter must give the
-dispatcher a way to ask.
+Batching trades latency for room. Each effect of joining a batch falls on
+a different party.
 
-**2. Can a refused item ride in a call that starts anyway?**
+| Effect of joining a batch | Who it affects |
+| --- | --- |
+| The item starts sooner than it would in a later call. | The item that joins. Always a gain. |
+| The call gets larger, so it can run longer. | Every item already in the call. |
+| One slow or failing item delays or fails all. | Every item in the call. |
+| N items use one unit of room. | The pool. A gain, if the cost is for each call. |
 
-This depends on what a call costs the vendor.
+So an item's own tolerance never argues against joining. The limit comes
+from the least tolerant item in the call.
 
-- If the cost is for each call, a call with 30 items costs the same as a
-  call with 50. To refuse 20 items that could fill it saves nothing. The
-  better rule is: an item below the threshold cannot cause a call, but it
-  can fill spare room in a call that an admitted item caused.
-- If the cost is for each item, a ride is not free, and the item stays
-  refused.
+### The rules
 
-A ride has two costs even when the vendor cost is for each call. A larger
-call can take longer, so it holds its room longer. And a run that is shed
-gets some of its calls done but not all, which has value only if each
-result is useful alone (a cache entry is; one page of a report is not).
+1. **`groupOf` is technical only.** It says which items can share one
+   vendor call. It does not include tolerance or importance.
+2. **Each item causes a call at its own tolerance class and importance
+   level.** Items of one group with the same pair form calls together, in
+   due-time order. The pool sees each call with that class, that level,
+   and the earliest due time among its items.
+3. **Each tolerance class has a size limit.** For example: interactive 5,
+   prompt 25, background 100. A limit of 1 means no batching for that
+   class. The limit bounds how long the call runs, and how many items one
+   failure affects when the vendor cannot report partial success.
+4. **Spare room is filled when the call starts.** The fill comes from the
+   same group, from items of equal or longer tolerance, in due-time
+   order. An item that rides leaves its own queue, so its queue wants
+   fewer calls. An item never rides in a call of a longer-tolerance class.
+5. **A call does not wait to fill.** The waiting set picks the items when
+   the permit arrives. With spare room in the pool, calls go out small
+   and fast. When the pool is the limit, items collect while they wait,
+   and calls fill. So backpressure from the pool causes more batching,
+   with no setting.
 
-The sketch starts without rides. Rides are a later addition for pools
-where the cost is for each call.
+### Weight (a proposal, not agreed)
 
-**3. What does a mixed call tell the pool?**
+A size limit counts items, but items differ in weight. One heavy
+background item can slow an interactive call. Also, a vendor can accept
+more items in one call than it processes in parallel. So the call's time
+depends on the number of items and on the weight of each.
 
-A call that carries items of different tolerance and importance still
-asks the pool for room once.
+The proposal:
 
-- Rank: the call takes the due time of its most urgent item.
-- Headroom: if one short-tolerance item lets the call use headroom, 49
-  long-tolerance items use it too, and make the call slower.
-- Floors: if the call counts under the floor of its most important item,
-  less important items use that floor.
+- **`weightOf(input)`** gives an item's weight. The default is 1, which
+  gives the count rule above. The submitter estimates it from the
+  request, for example the number of records or the days in a date range.
+- **Each tolerance class has a weight budget** in place of an item
+  count. The call fills until the sum of weights reaches the budget. This
+  covers the case where the vendor processes items in sequence.
+- **A rider cannot be heavier than the item that caused the call.** This
+  covers the case where the vendor processes items in parallel, so the
+  heaviest item sets the call's time.
+- **An item heavier than the budget goes alone.** A weight of `Infinity`
+  therefore marks an item that must not share a call.
 
-The Linux block layer avoids this: it does not merge requests of
-different I/O priority. The equivalent here is that a lane holds one
-tolerance class and one importance level, so a call has one value of
-each. The cost is smaller batches. The monorepo already collapses
-in-flight work for each workload separately, so this would not make its
-batches smaller than they are today.
+Later options, not in the sketch:
 
-The sketch takes that rule: `groupOf` includes the tolerance class and
-the importance level. Only the due time and the unit of work differ
-inside a lane.
+- Learn the call time as a function of weight for each group, from the
+  call times that the limiter already measures. Then set the budget from
+  the slack of the least tolerant item.
+- After a failed batch is split and retried, mark the item that failed
+  alone, and send it alone from then on.
+
+### Pools where the cost is for each item
+
+If every pool that a call draws on charges for each item, a batch saves
+no room and only couples its items. Such items must not share a call.
+
+`groupOf` cannot say this today. Its result is the lane's `Map` key and
+also the lane's context. So `undefined` is one more group: all such items
+would share one lane and one call. A unique key for each item would give
+each item its own context, and the admitter finds pools by context.
+
+Two ways to say it:
+
+- A weight of `Infinity`, if the weight proposal is taken.
+- A separate option on the waiting set, such as `canShareCall(input)`.
+
+If a call draws on one pool that charges for each call and one that
+charges for each item, a batch still saves room in the first. It then
+needs several units from the second in one request. That case has the
+starvation problems of large requests, and the sketch does not take it
+on: such items do not share calls.
 
 ## The seam between the dispatcher and the admitter
 
@@ -304,10 +342,11 @@ type Admitter<Context> = {
 };
 ```
 
-A batch takes the rank of its most urgent member. A lane holds one
-tolerance class and one importance level (see "Shedding and batches"), so
-those two values can belong to the handle that `open` returns. The sketch
-does not yet show that.
+A call takes the due time of its most urgent item. Each call has one
+tolerance class and one importance level (see "Batches"), so the
+dispatcher can open one handle for each such pair in a group. The two
+values then belong to the handle, and only ranks change. The sketch does
+not yet show that.
 
 ## Reservations across pools
 
@@ -361,8 +400,11 @@ in one pool, or does so on the client side of a vendor limit.
    list.
 4. **How to detect overload** for a pool that has no latency signal, such
    as a token bucket.
-5. **Rides.** Whether an item below the threshold can fill spare room in
-   a call, for pools where the cost is for each call.
+5. **Rides for shed items.** Whether an item below the threshold can
+   fill spare room in a call, by the rider rule.
 6. **Fallback** when a shared pool cannot be reached: open, or a bounded
    local limit.
 7. **Migration** from partition names to tolerance and importance.
+8. **Failure across units of work.** One failed call fails items from
+   several runs. The usual remedy is to split the batch and retry the
+   halves. This belongs to the retry design.
