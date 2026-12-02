@@ -337,15 +337,21 @@ on: such items do not share calls.
 ### The group and the priority are objects on the item
 
 ```ts
-type Group = {
-  // What groups compare by. The default is the object itself.
-  readonly key?: unknown;
-  readonly operationName?: string;
+class Group {
+  // What groups compare by. The default is the group itself.
+  readonly key: unknown;
   // How many items of one call the vendor processes at a time. Default 1.
-  readonly parallelism?: number;
-  // The most items that the vendor accepts in one call.
-  readonly maxBatchSize?: number;
-};
+  readonly parallelism: number;
+  // The most items that the vendor accepts in one call. Default 20, the
+  // `DEFAULT_MAX_BATCH_SIZE` of PR 17.
+  readonly maxBatchSize: number;
+
+  constructor(options?: {
+    key?: unknown;
+    parallelism?: number;
+    maxBatchSize?: number;
+  });
+}
 
 type Priority = {
   readonly tolerance: number; // milliseconds
@@ -364,6 +370,10 @@ class Item<Input, Result> {
 - **`groupOf(input)` returns a `Group`.** The facts about the vendor
   operation are its properties. There is no `parallelismOf(group)` or
   `maxBatchSizeOf(group)`.
+- **`Group` is a class.** Each argument of the constructor is optional.
+  The constructor applies the defaults and checks the values, so each
+  property of an instance is always set. Code that reads a group needs no
+  default of its own.
 - **The item holds its group.** The group stays reachable after the item
   starts, for `invoke`, for the published values, and for a sharing
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
@@ -385,9 +395,11 @@ For a fixed list of vendor operations, the caller makes each group once,
 and nothing more is necessary.
 
 A group that depends on request data, such as a date, cannot be made
-once. For it, the group has a `key`:
+once. For it, the caller gives a `key`:
 
-- The waiting set finds the lane by `group.key`, compared as a `Map` key.
+- The waiting set always finds the lane by `group.key`, compared as a
+  `Map` key. With no `key` argument, the key is the group itself, which
+  gives comparison by reference.
 - The first group object with a key becomes the lane's group. A later
   object with the same key is dropped, and its item holds the lane's
   object.
@@ -407,14 +419,17 @@ function existed so that a context could be an object that holds a
 priority. Now the priority is on the item, and the group has its own
 `key`.
 
-#### The group and the operation name
+#### The operation name is not on the group
 
-The operation name is a property of the group, not always equal to it.
-Two items that can share a call are the same operation. Two items of the
-same operation cannot always share a call, for example when each call
-takes one date. Also, a call's time depends on its weight, so one
-operation name covers calls of different sizes. The baseline of
-`GroupAwareLimit` may need the call weight as well as the name.
+`GroupAwareLimit` continues to derive the operation name itself. Not
+every item needs one. Also, a later `key` can hold it, for example a
+composite of an operation name and a key of the arguments. A separate
+property would then repeat it.
+
+One point to settle when the limit is rebuilt: a call's time depends on
+its weight, so one operation name covers calls of different sizes. The
+baseline of `GroupAwareLimit` may need the call weight as well as the
+name.
 
 ## The seam between the dispatcher and the admitter
 
