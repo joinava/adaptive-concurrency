@@ -81,9 +81,8 @@ An item is admitted by one of two objects.
   ```
 
   So a unit gives all its items one due time. The item with the earliest
-  due time goes first. All due times are wall-clock times in
-  milliseconds, so different types of work compare directly, in one
-  process and between processes. See "The clock".
+  due time goes first. All due times are in milliseconds on one
+  clock, so different types of work compare directly. See "The clock".
   Real-time scheduling uses the same primitives: a release time and a
   relative deadline give the absolute deadline.
 - **The reference time comes from the unit.** For a user request it is
@@ -112,29 +111,36 @@ An item is admitted by one of two objects.
 ### The clock
 
 The dispatcher gets its clock by injection. It does not read a global
-clock.
+clock. PR 17's dispatcher takes `now: () => number`, with
+`performance.now()` as the default. The monorepo has a `ClockService`
+(`packages/utils/src/reliability/clock-service.ts`) with a wall clock, a
+monotonic clock, timers, and a fake for tests. It can move into the
+scheduling package and replace the `now` option.
 
-- **Due times are wall-clock times,** in milliseconds since the epoch. A
-  reference time such as a last success time or a request time is a
-  wall-clock time. A shared pool also compares the due times of several
-  processes. A reading of `performance.now()` can do neither, because its
-  origin is the start of the process.
-- **Durations use the monotonic clock.** Examples are how long an item
-  waited and how long a call ran. `submittedAt` stays a monotonic time,
-  as in PR 17. So an item holds two times from two clocks, and the
-  `PerformanceNow` tag of PR 17 keeps them apart.
-- **Timers use the same injected clock,** so that a test can drive all of
-  them.
+Which clock gives the due time is not decided. The facts:
 
-PR 17's dispatcher takes `now: () => number`, with `performance.now()` as
-the default. The monorepo has a `ClockService`
-(`packages/utils/src/reliability/clock-service.ts`) with the three
-parts: `now()` for the wall clock, `monotonicNowMs()`, and `setTimeout`.
-It also has a fake for tests. It can move into the scheduling package and
-replace the `now` option.
+- **Inside one process, items compare with each other all the time.**
+  That comparison must be exact for small tolerances. A wall clock has a
+  resolution of 1 ms and can step backward, so it is a poor fit.
+- **A wall-clock time enters in one place:** the reference time of a
+  `UnitOfWork`. A request time or a last success time comes from another
+  process or from storage.
+- **No pool compares the due times of two processes.** The shed threshold
+  is an importance level and a hash, not a time. An earlier version of
+  this section said that a shared pool compares due times. That was
+  wrong.
 
-Clocks of two processes differ by a few milliseconds. That is small
-against tolerances of seconds, so the sketch accepts it.
+A proposal: every time on an item is a monotonic time, as in PR 17. The
+dispatcher reads the wall clock once, to get the offset between the two
+clocks. It uses the offset to convert a unit's reference time when it
+makes an item. Then:
+
+- A `Priority` item's due time is its monotonic submit time plus its
+  tolerance. It is exact, for a tolerance of 1 ms too.
+- A unit's due time has the error of the conversion: the difference
+  between the clocks of the two processes, usually a few milliseconds.
+  This matters only for a unit that crosses processes and has a tolerance
+  of that size.
 
 ### Lines
 
@@ -186,11 +192,35 @@ partitions. Lines at the pools' thresholds replace them.
   Nothing needs that today. If a fair share for each unit is wanted
   later, the unit's key is the natural label.
 
-## One pool for each capacity
+## Pools
 
-Each capacity has one pool. An item does not select a cell of the capacity
-in advance. The pool's rules decide which part of its room an item can
-use.
+The group decides which pools a call draws on. The priority decides how
+each pool treats the call.
+
+- **A call uses room once, for all its items.** So all the items of a
+  call draw on the same pools. That is what a group is: the items that
+  can share a call.
+- **Each capacity maps a group to a pool.** A capacity takes a function of
+  the group, for example `redisBucket({ keyOf: (group) => ... })`. A
+  capacity with no key has one pool. A capacity with a key, such as a
+  bucket for each vendor site, has one pool for each key. When the
+  function returns `undefined`, the capacity does not apply to the group.
+- **The priority never selects the pool.** The partition of the older
+  design is gone: an item does not select a cell in advance. The pool's
+  rules decide which part of its room a call can use.
+- **The admitter finds a group's pools once,** when a line of the group
+  is made, and keeps them on the line.
+- **The group must carry the data that the functions read,** such as the
+  site. The form of that data is not decided.
+
+The monorepo has one case where the priority selects the pool today:
+AxisCare's latency-sensitive calls skip the site bucket. The history
+shows that this is a workaround, not a fact about the vendor. PR #10122
+added it so that the bucket could never refuse interactive work, while
+stating that AxisCare counts every call for each site. PR #14782 then
+put one operation back under the bucket, after 36 calls that skipped it
+caused a vendor 429. With headroom in the bucket, no call needs to skip
+it.
 
 A pool reserves room in two ways.
 
@@ -354,7 +384,8 @@ depends on the number of items and on the weight of each.
 - **The call weight must stay within the call's budget.** The rule is
   the same for every item in the call. A rider has no separate rule.
 - **An item that alone exceeds the budget goes alone.** A weight of
-  `Infinity` therefore marks an item that must not share a call.
+  No special weight marks an item that must not share a call: the item has
+  its natural weight, and the budget decides.
 - **The budget and the weights use one unit.** Expected time alone, in
   milliseconds, is the most useful unit: the budget can then come from
   the tolerance. A count of records is easier to estimate and works if
@@ -397,11 +428,8 @@ Later options, not in the sketch:
 
 If every pool that a call draws on charges for each item, a batch saves
 no room and only couples its items. Such items must not share a call.
-`weightOf` returns `Infinity` for them.
-
-`groupOf` cannot say this. Its result is the lane's `Map` key and also
-the lane's context. So `undefined` is one more group: all such items
-would share one lane and one call.
+Their group has `maxBatchSize: 1`. The same setting serves a vendor
+operation that accepts one item for each call.
 
 If a call draws on one pool that charges for each call and one that
 charges for each item, a batch still saves room in the first. It then
