@@ -362,9 +362,23 @@ from the least tolerant item in the call.
    the number of items. See "Weight". How the budget is set is not
    decided: see the open points.
 4. **Spare room is filled when the call starts.** The fill comes from the
-   same group, from the group's other lanes, in due-time order. An item
-   that rides leaves its own lane, so its lane wants fewer calls. A rider
-   must not make the call too heavy for the least tolerant item in it.
+   same group: from the leader's lane, and from the group's lanes with
+   the same or a longer tolerance segment. The waiting set merges those
+   lanes in due-time order. An item that rides leaves its own lane, so
+   its lane wants fewer calls.
+
+   A rider never comes from a lane with a shorter tolerance segment.
+   - The pool granted the call with the tolerance of the leader's lane. A
+     rider with a shorter tolerance would change that after the grant.
+   - Such a rider may not gain. The call was sized for a long tolerance,
+     so it can be slow. The rider's own lane can get a small, fast call
+     soon, because it qualifies for headroom.
+   - The fill then reads only some of the group's lanes, and no rider
+     can lower the call's budget.
+
+   When the fill stops is not settled. An item that is too heavy does not
+   fit, and the items behind it may fit. So the fill needs a bound on how
+   far it looks. See open point 10.
 5. **A call does not wait to fill.** The waiting set picks the items when
    the permit arrives. With spare room in the pool, calls go out small
    and fast. When the pool is the limit, items collect while they wait,
