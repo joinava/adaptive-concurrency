@@ -735,8 +735,20 @@ in one pool, or does so on the client side of a vendor limit.
 3. **Numbers that compare across processes.** Due times compare if every
    submitter derives them the same way. Importance levels need one shared
    list.
-4. **How to detect overload** for a pool that has no latency signal, such
-   as a token bucket.
+4. **How to detect overload.** The sketch defines overload and borrows
+   DAGOR's adjustment, but it has no test for "overloaded". DAGOR's test
+   is an average queuing time above 20 ms in a window. Candidates for
+   ours:
+   - Lateness: calls start after their due time for a whole window. No
+     fixed number is needed, because each item states its tolerance.
+   - A vendor refusal, as an immediate signal.
+   - The expected wait of an arriving item, against its tolerance.
+
+   A full pool alone is not overload. Lateness still needs: which pool
+   gets the blame when a call draws on two; whether the processes of a
+   shared pool report to it or each keeps its own threshold; which
+   importance levels count; the response after an outage, when all
+   periodic work is overdue at once; and the length of the window.
 5. **Rides for shed items.** Whether an item below the threshold can
    fill spare room in a call, by the rider rule.
 6. **Fallback** when a shared pool cannot be reached: open, or a bounded
@@ -763,3 +775,10 @@ in one pool, or does so on the client side of a vendor limit.
     items that arrive a moment later find the limit full and wait. So
     some short wait must stay. To decide: its form, whether it belongs to
     the operation, and how it relates to the tolerance.
+12. **When the shed check runs.** "Shed on arrival" checks an item once.
+    An item that passed the check stays in the queue when the threshold
+    rises later, and it can then wait until it times out. Three options.
+    Check on arrival only. Check again when the item's call starts. Or
+    sweep the waiting items when the threshold rises. This depends on
+    open point 4, because the signal decides how often the threshold
+    moves.
