@@ -203,8 +203,9 @@ each pool treats the call.
   rules decide which part of its room a call can use.
 - **The admitter finds a group's pools once,** when a line of the group
   is made, and keeps them on the line.
-- **The group must carry the data that the functions read,** such as the
-  site. The form of that data is not decided.
+- **The group carries the data that the functions read,** such as the
+  site, in its arguments. See "The group and the unit of work are objects
+  on the item".
 
 The monorepo has one case where the priority selects the pool today:
 AxisCare's latency-sensitive calls skip the site bucket. The history
@@ -387,8 +388,8 @@ depends on the number of items and on the weight of each.
   the tolerance. A count of records is easier to estimate and works if
   the call time is in proportion to it.
 
-Two settings belong to the group, because they are facts about the vendor
-operation. See "The group and the unit of work are objects on the item".
+Two settings belong to the group's operation, because they are facts
+about the vendor operation. See "The group and the unit of work are objects on the item".
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -424,7 +425,7 @@ Later options, not in the sketch:
 
 If every pool that a call draws on charges for each item, a batch saves
 no room and only couples its items. Such items must not share a call.
-Their group has `maxBatchSize: 1`. The same setting serves a vendor
+Their operation has `maxBatchSize: 1`. The same setting serves a vendor
 operation that accepts one item for each call.
 
 If a call draws on one pool that charges for each call and one that
@@ -436,21 +437,34 @@ on: such items do not share calls.
 ### The group and the unit of work are objects on the item
 
 ```ts
-class Group {
-  // What groups compare by. The default is the group itself.
-  readonly key: unknown;
+// A vendor operation that takes several items in one call.
+class BulkOperation<Args extends JsonObject | undefined = undefined> {
   // How many items of one call the vendor processes at a time. Default 1.
   readonly parallelism: number;
   // The most items that the vendor accepts in one call. Default 20, the
   // `DEFAULT_MAX_BATCH_SIZE` of PR 17.
   readonly maxBatchSize: number;
 
-  constructor(options?: {
-    key?: unknown;
-    parallelism?: number;
-    maxBatchSize?: number;
-  });
+  constructor(options?: { parallelism?: number; maxBatchSize?: number });
+
+  // The only way to make a group.
+  calledWith(args: Args): BulkOperationCall<Args>;
 }
+
+// The group of an item: an operation, with the arguments that all the
+// items of one call share.
+class BulkOperationCall<Args> {
+  readonly operation: BulkOperation<Args>;
+  readonly args: Args;
+}
+
+const getVisits = new BulkOperation<{ site: string; date: string }>({
+  parallelism: 5,
+  maxBatchSize: 50,
+});
+
+// groupOf: (input) =>
+//   getVisits.calledWith({ site: input.site, date: input.date })
 
 class Priority {
   readonly tolerance: number; // milliseconds
@@ -471,7 +485,7 @@ class UnitOfWork {
 
 class Item<Input, Result> {
   readonly input: Input;
-  readonly group: Group;
+  readonly group: BulkOperationCall<Args>;
   readonly unitOfWork: UnitOfWork;
   // Also: weight, identity.
 }
@@ -498,13 +512,28 @@ dispatcher.submit({ input });
 dispatcher.submit({ input, unitOfWork: auditUnit });
 ```
 
-- **`groupOf(input)` returns a `Group`.** The facts about the vendor
-  operation are its properties. There is no `parallelismOf(group)` or
-  `maxBatchSizeOf(group)`.
-- **`Group` is a class.** Each argument of the constructor is optional.
-  The constructor applies the defaults and checks the values, so each
-  property of an instance is always set. Code that reads a group needs no
-  default of its own.
+- **A group is an operation and its arguments.** Items are not tagged
+  with an arbitrary group. What unites the items of a group is that they
+  invoke the same operation with the same arguments for the whole call.
+  The monorepo's data loaders have the same split: a slice key for the
+  arguments that a batch shares, and a key for each item.
+- **The settings are on the operation.** `parallelism` and `maxBatchSize`
+  are facts about the vendor operation. The code makes each operation
+  once. A group has no settings of its own, so two groups cannot hold
+  settings that conflict.
+- **`calledWith` is the only way to make a group.** Two groups with the
+  same operation and equal arguments are equal values. Making the same
+  group twice is harmless.
+- **The arguments are JSON.** `calledWith` computes their canonical
+  string once. The waiting set finds the lane by the operation's identity
+  and that string. An operation with no arguments has one group.
+- **Capacity functions read typed data:** `keyOf: (group) =>
+  group.args.site`.
+- **The names are not settled.** In PR 17 a "call" is one invocation of
+  the vendor, and a group has many of those over time, so
+  `BulkOperationCall` can mislead. "Bulk" is also the name of a monorepo
+  partition. A candidate: `Operation`, and `BoundOperation` for an
+  operation with its arguments bound.
 - **The item holds its group.** The group stays reachable after the item
   starts, for `invoke`, for the published values, and for a sharing
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
@@ -541,43 +570,31 @@ dispatcher.submit({ input, unitOfWork: auditUnit });
 - **The weight and the identity stay on each item,** because they differ
   for each item.
 
-#### Groups compare by reference, or by `key`
+#### How groups compare
 
-Groups compare by reference in PR 17 already: the group is a `Map` key.
-For a fixed list of vendor operations, the caller makes each group once,
-and nothing more is necessary.
+Groups compare by reference in PR 17: the group is a `Map` key. Here a
+group compares by its operation's identity and the canonical string of
+its arguments. No table of groups exists, and a group object lives as
+long as the items that hold it.
 
-A group that depends on request data, such as a date, cannot be made
-once. For it, the caller gives a `key`:
-
-- The waiting set always finds the lane by `group.key`, compared as a
-  `Map` key. With no `key` argument, the key is the group itself, which
-  gives comparison by reference.
-- The first group object with a key becomes the lane's group. A later
-  object with the same key is dropped, and its item holds the lane's
-  object.
-- So the waiting set's own `Map` of lanes is the table that makes one
-  object for each key. No other table exists, and the object lives as
-  long as its lane and its items.
-- Two objects with the same key must hold the same facts. The first one
-  wins. A development check can compare them.
-
-The TC39 composites proposal would let `key` be a composite value that
-`Map` compares by its parts. Until then, `key` is a string or another
-primitive.
+The TC39 composites proposal would let the arguments be a composite value
+that `Map` compares by its parts. The canonical string then goes away,
+and the call sites do not change.
 
 This replaces the `keyOf(context)` that PR 17's plan and
 [queue-aware-admission.md](./queue-aware-admission.md) list. That
 function existed so that a context could be an object that holds a
-priority. Now the item's unit of work gives the priority, and the group
-has its own `key`.
+priority. Now the item's unit of work gives the priority.
+
+An earlier version of this sketch had one `Group` class that held the key
+and the settings. Two instances with the same key could then hold
+different settings.
 
 #### The operation name is not on the group
 
 `GroupAwareLimit` continues to derive the operation name itself. Not
-every item needs one. Also, a later `key` can hold it, for example a
-composite of an operation name and a key of the arguments. A separate
-property would then repeat it.
+every item needs one. The operation object is a natural source for it:
+the limit can keep one baseline for each operation.
 
 One point to settle when the limit is rebuilt: a call's time depends on
 its weight, so one operation name covers calls of different sizes. The
