@@ -338,8 +338,9 @@ from the least tolerant item in the call.
 
 ### The rules
 
-1. **`groupOf` is technical only.** It says which items can share one
-   vendor call. It does not include tolerance or importance.
+1. **A group is technical only.** It says which items can share one
+   vendor call: those with the same operation and the same arguments. It
+   does not include tolerance or importance.
 2. **Each item causes a call from its own line.** The items of one line
    form calls together, in due-time order. The pool sees each call with
    the line's importance level, and with the shortest tolerance and the
@@ -366,8 +367,8 @@ long-tolerance item can slow a short-tolerance call. Also, a vendor can accept
 more items in one call than it processes in parallel. So the call's time
 depends on the number of items and on the weight of each.
 
-- **`weightOf(input)`** gives an item's weight. The default is 1. The
-  submitter estimates it from the request, for example the number of
+- **The operation's `weightOf(input)`** gives an item's weight. The
+  default is 1. The operation estimates it from the input, for example the number of
   records or the days in a date range.
 - **A call has a weight:**
 
@@ -437,34 +438,46 @@ on: such items do not share calls.
 ### The group and the unit of work are objects on the item
 
 ```ts
-// A vendor operation that takes several items in one call.
-class BulkOperation<Args extends JsonObject | undefined = undefined> {
+// A vendor operation. One call of it takes one or more items.
+class Operation<Args extends JsonObject | undefined, Input, Result> {
   // How many items of one call the vendor processes at a time. Default 1.
   readonly parallelism: number;
   // The most items that the vendor accepts in one call. Default 20, the
   // `DEFAULT_MAX_BATCH_SIZE` of PR 17.
   readonly maxBatchSize: number;
 
-  constructor(options?: { parallelism?: number; maxBatchSize?: number });
+  constructor(options: {
+    // Runs one call. As in PR 17, it resolves with one result or Error
+    // for each item, in order.
+    invoke: (
+      args: Args,
+      items: readonly Item<Input, Result>[],
+    ) => Promise<readonly (Result | Error)[]>;
+    parallelism?: number;
+    maxBatchSize?: number;
+    weightOf?: (input: Input) => number;
+  });
 
   // The only way to make a group.
-  calledWith(args: Args): BulkOperationCall<Args>;
+  with(args: Args): BoundOperation<Args, Input, Result>;
 }
 
 // The group of an item: an operation, with the arguments that all the
 // items of one call share.
-class BulkOperationCall<Args> {
-  readonly operation: BulkOperation<Args>;
+class BoundOperation<Args, Input, Result> {
+  readonly operation: Operation<Args, Input, Result>;
   readonly args: Args;
 }
 
-const getVisits = new BulkOperation<{ site: string; date: string }>({
+const getVisits = new Operation({
+  invoke: (args: { site: string; date: string }, items) =>
+    fetchVisits(args.site, args.date, items.map((item) => item.input)),
   parallelism: 5,
   maxBatchSize: 50,
 });
 
-// groupOf: (input) =>
-//   getVisits.calledWith({ site: input.site, date: input.date })
+// The submitter names the group. The input is the part for one item.
+dispatcher.submit(getVisits.with({ site, date }), visitId);
 
 class Priority {
   readonly tolerance: number; // milliseconds
@@ -485,7 +498,7 @@ class UnitOfWork {
 
 class Item<Input, Result> {
   readonly input: Input;
-  readonly group: BulkOperationCall<Args>;
+  readonly group: BoundOperation<Args, Input, Result>;
   readonly unitOfWork: UnitOfWork;
   // Also: weight, identity.
 }
@@ -496,7 +509,8 @@ A submission names its unit, or leaves it to the dispatcher:
 ```ts
 const dispatcher = createDispatcher({
   // Called for a submission that has no unit of work.
-  makeUnitOfWork: (input) => unitOfWorkContext.getStore() ?? loneUnit(input),
+  makeUnitOfWork: (group, input) =>
+    unitOfWorkContext.getStore() ?? loneUnit(group, input),
   // ...
 });
 
@@ -506,10 +520,10 @@ unitOfWorkContext.enterWith(
 );
 
 // Inside the request:
-dispatcher.submit({ input });
+dispatcher.submit(getVisits.with({ site, date }), visitId);
 
 // Rare: a part of the work that has a different priority.
-dispatcher.submit({ input, unitOfWork: auditUnit });
+dispatcher.submit(writeAudit.with(), record, { unitOfWork: auditUnit });
 ```
 
 - **A group is an operation and its arguments.** Items are not tagged
@@ -521,19 +535,27 @@ dispatcher.submit({ input, unitOfWork: auditUnit });
   are facts about the vendor operation. The code makes each operation
   once. A group has no settings of its own, so two groups cannot hold
   settings that conflict.
-- **`calledWith` is the only way to make a group.** Two groups with the
-  same operation and equal arguments are equal values. Making the same
-  group twice is harmless.
-- **The arguments are JSON.** `calledWith` computes their canonical
-  string once. The waiting set finds the lane by the operation's identity
-  and that string. An operation with no arguments has one group.
+- **`with` is the only way to make a group.** Two groups with the same
+  operation and equal arguments are equal values. Making the same group
+  twice is harmless.
+- **The arguments are JSON.** `with` computes their canonical string
+  once. The waiting set finds the lane by the operation's identity and
+  that string. An operation with no arguments has one group.
 - **Capacity functions read typed data:** `keyOf: (group) =>
   group.args.site`.
-- **The names are not settled.** In PR 17 a "call" is one invocation of
-  the vendor, and a group has many of those over time, so
-  `BulkOperationCall` can mislead. "Bulk" is also the name of a monorepo
-  partition. A candidate: `Operation`, and `BoundOperation` for an
-  operation with its arguments bound.
+- **The operation owns the function that runs a call.** `invoke` gets
+  the arguments of the group and the items. So the split between what a
+  call shares and what each item adds is in the function's signature.
+- **The submitter names the group.** `submit` takes a bound operation and
+  one item's input. No `groupOf` option derives the group from the input.
+- **One dispatcher serves many operations.** The types of the input and
+  the result belong to the operation, not to the dispatcher. PR 17's
+  `Dispatcher<Input, Result, Context>` loses its three type parameters,
+  and `submit` takes them from the bound operation.
+- **What else moves to the operation is not decided.** `weightOf` is
+  there, because it reads one operation's input. The identity for
+  sharing is likely the same. The schedule that makes a lane wait for a
+  batch (PR 17's `batchScheduleFn`) may be for each operation too.
 - **The item holds its group.** The group stays reachable after the item
   starts, for `invoke`, for the published values, and for a sharing
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
@@ -549,7 +571,7 @@ dispatcher.submit({ input, unitOfWork: auditUnit });
   none.** The usual form reads the unit of the current request or run
   from `AsyncLocalStorage`. Then inner code does not choose a priority.
 - **A lone item gets a new unit,** with a random key and the submit time
-  as its reference time. `makeUnitOfWork` gets the input, so it can
+  as its reference time. `makeUnitOfWork` gets the group and the input, so it can
   choose the priority from it.
 - **Each argument of the `UnitOfWork` constructor is required.**
 - **The key is a value, not the object.** The shed decision must be the
@@ -590,7 +612,7 @@ An earlier version of this sketch had one `Group` class that held the key
 and the settings. Two instances with the same key could then hold
 different settings.
 
-#### The operation name is not on the group
+#### The operation name
 
 `GroupAwareLimit` continues to derive the operation name itself. Not
 every item needs one. The operation object is a natural source for it:
