@@ -33,16 +33,28 @@ DAGOR works this way: the entry service sets the priority of a request,
 and every downstream request copies it. The SRE book propagates deadlines
 and criticality the same way.
 
+An item is admitted by one of two objects.
+
+- **A `Priority`** holds a tolerance and an importance. It is for work
+  that is not part of a unit. One object serves all items of one kind of
+  work.
+- **A `UnitOfWork`** holds a priority, a key and a reference time. One
+  object serves all items of one run or one request.
+
+| On the priority | What it is | What uses it |
+| --- | --- | --- |
+| Tolerance | The fixed wait that this work accepts, in milliseconds. | Order, through the due time. Headroom. Lines. |
+| Importance | A level from a small shared list. | Floors and shedding. |
+
 | On the unit of work | What it is | What uses it |
 | --- | --- | --- |
+| Priority | The one priority of all the unit's items. | As above. |
 | Key | Identifies the unit. | Which work to shed inside one importance level. |
-| Importance | A level from a small shared list. | Floors and shedding. |
-| Tolerance | The fixed wait that this work accepts, in milliseconds. | Order, through the due time. Headroom. Lines. |
 | Reference time | The time from which the tolerance counts. | Order, through the due time. |
 
 | On the item | What it is | What uses it |
 | --- | --- | --- |
-| Unit of work | A reference to the unit. | All of the above. |
+| `admitBy` | A reference to a priority or to a unit of work. | All of the above. |
 | Group | Which items can share one vendor call. | Batches. |
 | Weight | How heavy the item is. | Batches. |
 | Identity | A key for "the same work". | Sharing. |
@@ -54,10 +66,8 @@ and criticality the same way.
 - **One unit has one due time.** Every call made for a user request
   shares the user's deadline. Every call of a background run shares the
   run's due time.
-- **Work with no unit uses a shared object.** An object with a tolerance
-  and an importance, and no key and no reference time, serves all items
-  of one kind of work. Each such item is its own unit, and its reference
-  time is its submit time.
+- **An item with only a priority is its own unit.** Its tolerance counts
+  from its own submit time, and the pool sheds it alone.
 - **A part with a different priority is a different unit.** A user read
   that also writes an audit record has a part that can wait. The code
   starts a second unit for that part.
@@ -65,12 +75,11 @@ and criticality the same way.
   the tolerance:
 
   ```
-  due time = (unit.referenceTime ?? item.submittedAt) + unit.tolerance
+  With a priority:      due time = item.submittedAt + priority.tolerance
+  With a unit of work:  due time = unit.referenceTime + unit.priority.tolerance
   ```
 
-  A unit with a reference time gives all its items one due time. A unit
-  with none is a shared object for a kind of work: each of its items
-  counts its tolerance from its own submit time. The item with the earliest due time goes first. All due
+  So a unit gives all its items one due time. The item with the earliest due time goes first. All due
   times are in milliseconds, so different types of work compare directly.
   Real-time scheduling uses the same primitives: a release time and a
   relative deadline give the absolute deadline.
@@ -383,20 +392,23 @@ class Group {
   });
 }
 
-class UnitOfWork {
+class Priority {
   readonly tolerance: number; // milliseconds
   readonly importance: Importance;
-  // Identifies the unit for the shed hash. With no key, each item that
-  // holds this object is its own unit.
-  readonly key: unknown;
-  // With no reference time, each item uses its submit time.
-  readonly referenceTime: number | undefined;
+
+  constructor(options: { tolerance: number; importance: Importance });
+}
+
+class UnitOfWork {
+  readonly priority: Priority;
+  // Identifies the unit for the shed hash.
+  readonly key: string;
+  readonly referenceTime: number;
 
   constructor(options: {
-    tolerance: number;
-    importance: Importance;
-    key?: unknown;
-    referenceTime?: number;
+    priority: Priority;
+    key: string;
+    referenceTime: number;
   });
 }
 
@@ -404,7 +416,7 @@ class Item<Input, Result> {
   readonly input: Input;
   readonly submittedAt: number;
   readonly group: Group;
-  readonly unit: UnitOfWork;
+  readonly admitBy: Priority | UnitOfWork;
   // Also: weight, identity.
 }
 ```
@@ -421,18 +433,28 @@ class Item<Input, Result> {
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
   object with the six fields of `Item` takes 88 bytes, and 96 bytes with
   one more reference.
-- **The item holds its unit of work.** One reference replaces three
-  values on each item: the priority, the unit's key and the reference
-  time.
-- **A `UnitOfWork` with no key is a shared priority.** The submitter
-  makes one for each kind of work, and every item of that kind holds it.
-  The default key is not the object itself, because then all those items
-  would be one unit.
-- **A `UnitOfWork` with a key is made once for each run or request,** by
-  the code that starts it. It reaches the inner code the way the
-  monorepo's workload does today: through `AsyncLocalStorage`, or from
-  the Temporal activity context.
-- **Lines do not compare units by reference.** They use the tolerance
+- **The item holds `admitBy`.** One reference gives the item its
+  priority, and, for an item of a unit, its key and reference time. The
+  name `admitBy` is not settled.
+- **A `Priority` is made once for each kind of work.** Every item of
+  that kind holds it.
+- **A `UnitOfWork` is made once for each run or request,** by the code
+  that starts it. It reaches the inner code the way the monorepo's
+  workload does today: through `AsyncLocalStorage`, or from the Temporal
+  activity context.
+- **Each argument of the `UnitOfWork` constructor is required.** A unit
+  with no key or no reference time has no meaning: that case is a
+  `Priority`.
+- **The key is a value, not the object.** The pool hashes the key to
+  decide which units to shed. The hash must be the same in every process
+  that makes calls for the unit, and after a retry that makes a new
+  object. An object's identity gives neither. (Not settled: the key could
+  default to the object for a unit that lives in one process and is never
+  made again.)
+- **Code that reads `admitBy` should not test its type.** Both classes
+  can answer the same questions: the tolerance, the importance, the due
+  time for a submit time, and the shed key or none.
+- **Lines do not compare these objects by reference.** They use the tolerance
   and the importance level, which are values. The shed check uses
   the key.
 - **Inner code can use a different unit, but this must be rare and
