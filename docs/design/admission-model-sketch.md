@@ -37,7 +37,7 @@ and criticality the same way.
 | --- | --- | --- |
 | Key | Identifies the unit. | Which work to shed inside one importance level. |
 | Importance | A level from a small shared list. | Floors and shedding. |
-| Tolerance | The fixed wait that this work accepts, in milliseconds. | Order, through the due time. Its class: headroom and lanes. |
+| Tolerance | The fixed wait that this work accepts, in milliseconds. | Order, through the due time. Headroom. Lines. |
 | Reference time | The time from which the tolerance counts. | Order, through the due time. |
 
 | On the item | What it is | What uses it |
@@ -62,7 +62,15 @@ and criticality the same way.
   that also writes an audit record has a part that can wait. The code
   starts a second unit for that part.
 - **The due time is the rank.** The due time is the reference time plus
-  the tolerance. The item with the earliest due time goes first. All due
+  the tolerance:
+
+  ```
+  due time = (unit.referenceTime ?? item.submittedAt) + unit.tolerance
+  ```
+
+  A unit with a reference time gives all its items one due time. A unit
+  with none is a shared object for a kind of work: each of its items
+  counts its tolerance from its own submit time. The item with the earliest due time goes first. All due
   times are in milliseconds, so different types of work compare directly.
   Real-time scheduling uses the same primitives: a release time and a
   relative deadline give the absolute deadline.
@@ -80,54 +88,44 @@ and criticality the same way.
   periodic work.
 - **Tolerance does not change while an item waits.** A refresh that is one
   hour late has an early due time, but its tolerance is still long. That
-  is why the tolerance class, not the due time, gives access to headroom.
-- **Tolerance has a value and a class.** The value is continuous and sets
-  the due time: a 15-minute refresh and a 60-minute refresh order
-  correctly. The class comes from the value by fixed boundaries. Headroom
-  and lanes use the class, because they divide room and batches, and a
-  division needs few parts. See "Tolerance classes".
+  is why the tolerance, not the due time, gives access to headroom.
+- **Tolerance is only a number.** There are no named classes and no
+  shared list of boundaries. See "Lines".
 - **A fixed external deadline does not fit.** For work such as "sync
   before the 9:00 shift", the due time is the primitive. No known work
   needs this today.
-### Tolerance classes
+### Lines
 
-The submitter states the tolerance in milliseconds. It does not name a
-class. The class follows from one shared list of boundaries, so the value
-and the class cannot disagree.
+Items wait in lines. A line is:
 
-A first proposal, taken from the three partitions that the monorepo has
-today:
+- a group;
+- a tolerance segment; and
+- an importance level.
 
-| Class | Tolerance | Who waits | Today's partition (backlog wait, deadline) |
-| --- | --- | --- | --- |
-| Interactive | Up to 10 s | A person | latency-sensitive (6 s, 20 s) |
-| Prompt | 10 s to 5 min | A workflow step; no person watches | latency-insensitive (4 min, 5 min) |
-| Background | More than 5 min, up to hours | Nothing; the result is used later | bulk-batch (10 min, 25 min) |
+A line keeps apart items that a pool treats differently. A pool treats
+tolerances differently only at its headroom threshold. So the boundaries
+of the tolerance segments are the headroom thresholds of the pools that
+the group draws on.
 
-- **The spacing is geometric.** Each boundary is about 30 times the one
-  before. Work whose tolerances differ by less than that can share room
-  and batches without harm.
-- **Three classes, four at most.** Each class splits lanes, so batches
-  get smaller. Each class that has headroom keeps room idle.
-- **Headroom names a class.** A pool's rule is "this share is held for
-  the interactive class", not "for tolerance below 8,500 ms".
-- **The boundaries are shared,** like the importance levels. A shared
-  pool and all its processes must agree on them.
+- One pool with a threshold at 16 s gives two segments: below and above.
+- Two pools with thresholds at 4 s and 60 s give three.
+- A threshold can be any value. No grid of allowed values exists.
+- The dispatcher gets the thresholds from the admitter when it is
+  constructed. A threshold cannot change later, because the lines would
+  have to be split again.
+- Lines are made when the first item arrives and dropped when empty, as
+  PR 17's lanes are. So the cost follows the lines that hold items.
 
-Prior systems follow the same pattern: a continuous time for order, and a
-few classes where a mechanism divides a resource.
+Importance also splits lines, because a pool gives room first to waiting
+work that is under its floor. The levels are a short fixed list.
 
-- Mobile networks define traffic classes by a delay budget for each
-  class, in steps such as 50 ms, 100 ms, 150 ms and 300 ms.
-- The Linux `mq-deadline` I/O scheduler has two classes with a time each:
-  reads expire after 500 ms and writes after 5 s.
-- A common practice for job queues is to name each queue by its latency
-  target, such as "within 30 seconds", "within 5 minutes" and "within 1
-  hour".
-- Rate-monotonic scheduling with few priority levels groups task periods
-  on a geometric grid.
+Without lines by tolerance, an overdue background item would be first in
+its group, and an interactive item behind it could not show the pool that
+it qualifies for headroom.
 
-These are from memory and are not verified against sources.
+An earlier version of this sketch had three named tolerance classes
+(interactive, prompt, background), taken from the monorepo's three
+partitions. Lines at the pools' thresholds replace them.
 
 ### Importance and the rest
 
@@ -156,7 +154,7 @@ A pool reserves room in two ways.
 
 | Reserved room | Purpose | Who can use it |
 | --- | --- | --- |
-| Headroom | Keeps a unit free, so that short-tolerance work does not wait for a long call to end. | Work in a named tolerance class. |
+| Headroom | Keeps a unit free, so that short-tolerance work does not wait for a long call to end. | Calls with a tolerance up to the pool's threshold. |
 | Floor | Guarantees that urgent traffic cannot take all the room from work that must happen. | Work at or above an importance level. |
 
 Today's `PartitionedStrategy` gives both from one label: the 60% share is
@@ -271,18 +269,19 @@ from the least tolerant item in the call.
 
 1. **`groupOf` is technical only.** It says which items can share one
    vendor call. It does not include tolerance or importance.
-2. **Each item causes a call at its own tolerance class and importance
-   level.** Items of one group with the same pair form calls together, in
-   due-time order. The pool sees each call with that class, that level,
-   and the earliest due time among its items.
-3. **Each tolerance class has a weight budget.** The budget bounds how
-   long the call runs, and how many items one failure affects when the
-   vendor cannot report partial success. With the default weight of 1, it
-   is a limit on the number of items. See "Weight".
+2. **Each item causes a call from its own line.** The items of one line
+   form calls together, in due-time order. The pool sees each call with
+   the line's importance level, and with the shortest tolerance and the
+   earliest due time among its items.
+3. **Each call has a weight budget.** The budget bounds how long the call
+   runs, and how many items one failure affects when the vendor cannot
+   report partial success. With the default weight of 1, it is a limit on
+   the number of items. See "Weight". How the budget is set is not
+   decided: see the open points.
 4. **Spare room is filled when the call starts.** The fill comes from the
-   same group, from items of equal or longer tolerance, in due-time
-   order. An item that rides leaves its own queue, so its queue wants
-   fewer calls. An item never rides in a call of a longer-tolerance class.
+   same group, from the group's other lines, in due-time order. An item
+   that rides leaves its own line, so its line wants fewer calls. A rider
+   must not make the call too heavy for the least tolerant item in it.
 5. **A call does not wait to fill.** The waiting set picks the items when
    the permit arrives. With spare room in the pool, calls go out small
    and fast. When the pool is the limit, items collect while they wait,
@@ -307,15 +306,13 @@ depends on the number of items and on the weight of each.
 
   This is the worst case for a vendor that processes `parallelism` items
   at a time: the heaviest item starts last.
-- **The call weight must stay within the budget of the call's tolerance
-  class.** The rule is the same for every item in the call. A rider has
-  no separate rule: it is held to the budget of the class that caused the
-  call.
+- **The call weight must stay within the call's budget.** The rule is
+  the same for every item in the call. A rider has no separate rule.
 - **An item that alone exceeds the budget goes alone.** A weight of
   `Infinity` therefore marks an item that must not share a call.
 - **The budget and the weights use one unit.** Expected time alone, in
-  milliseconds, is the most useful unit: the budgets can then be defaults
-  that come from the class tolerances. A count of records is easier to
+  milliseconds, is the most useful unit: the budget can then come from
+  the tolerance. A count of records is easier to
   estimate and works if the call time is in proportion to it.
 
 Two settings belong to the group, because they are facts about the vendor
@@ -346,7 +343,7 @@ Later options, not in the sketch:
   from those values.
 - A limit on how far riders can raise the call weight, as a fraction of
   the budget, if riders slow interactive calls too much.
-- A limit on the item count for each class, apart from weight, to bound
+- A limit on the item count of a call, apart from weight, to bound
   how many items one failure affects.
 - After a failed batch is split and retried, mark the item that failed
   alone, and send it alone from then on.
@@ -435,8 +432,8 @@ class Item<Input, Result> {
   the code that starts it. It reaches the inner code the way the
   monorepo's workload does today: through `AsyncLocalStorage`, or from
   the Temporal activity context.
-- **Lanes do not compare units by reference.** They use the tolerance
-  class and the importance level, which are values. The shed check uses
+- **Lines do not compare units by reference.** They use the tolerance
+  and the importance level, which are values. The shed check uses
   the key.
 - **Inner code can use a different unit, but this must be rare and
   visible.** The usual case is a part of the work that can wait.
@@ -521,11 +518,10 @@ type Admitter<Context> = {
 };
 ```
 
-A call takes the due time of its most urgent item. Each call has one
-tolerance class and one importance level (see "Batches"), so the
-dispatcher can open one handle for each such pair in a group. The two
-values then belong to the handle, and only ranks change. The sketch does
-not yet show that.
+A call takes the due time of its most urgent item. The dispatcher can
+open one handle for each line. The line's importance level then belongs
+to the handle. The sketch does not yet show that, and the form of this
+seam is not decided: see the open points.
 
 ## Reservations across pools
 
@@ -587,3 +583,12 @@ in one pool, or does so on the client side of a vendor limit.
 8. **Failure across units of work.** One failed call fails items from
    several runs. The usual remedy is to split the batch and retry the
    halves. This belongs to the retry design.
+9. **How a call's budget is set.** Two options. A fixed budget for each
+   tolerance segment. Or a continuous budget: a fraction of the shortest
+   tolerance in the call, which needs weights in time.
+10. **What the dispatcher tells the admitter.** Two options. The whole
+    list of wanted calls with their ranks, as `setWanted` shows. Or one
+    head for each line: the earliest due time, with a new head after each
+    grant. The first needs the waiting set to pack calls before they
+    start, which is costly when budgets depend on the items. The second
+    moves timeouts from the admitter to the waiting set.
