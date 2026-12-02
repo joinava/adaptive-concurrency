@@ -358,7 +358,8 @@ from the least tolerant item in the call.
    the permit arrives. With spare room in the pool, calls go out small
    and fast. When the pool is the limit, items collect while they wait,
    and calls fill. So backpressure from the pool causes more batching,
-   with no setting.
+   with no setting. This rule is not settled as written: see the open
+   point on the batch schedule.
 
 ### Weight
 
@@ -554,8 +555,8 @@ dispatcher.submit(writeAudit.with(), record, { unitOfWork: auditUnit });
   and `submit` takes them from the bound operation.
 - **What else moves to the operation is not decided.** `weightOf` is
   there, because it reads one operation's input. The identity for
-  sharing is likely the same. The schedule that makes a lane wait for a
-  batch (PR 17's `batchScheduleFn`) may be for each operation too.
+  sharing is likely the same. The batch schedule may be for each
+  operation too: see the open points.
 - **The item holds its group.** The group stays reachable after the item
   starts, for `invoke`, for the published values, and for a sharing
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
@@ -728,3 +729,12 @@ in one pool, or does so on the client side of a vendor limit.
     grant. The first needs the waiting set to pack calls before they
     start, which is costly when budgets depend on the items. The second
     moves timeouts from the admitter to the waiting set.
+11. **The batch schedule.** PR 17's `batchScheduleFn` lets a lane wait a
+    short time before it wants a call, for example one turn of the event
+    loop. Items that arrive together then share a call, at almost no
+    cost in latency. Rule 5 of "Batches" says a call does not wait to
+    fill. With spare room in the pool, that rule sends each item alone.
+    It can then use much more of a call limit than the work needs, and
+    items that arrive a moment later find the limit full and wait. So
+    some short wait must stay. To decide: its form, whether it belongs to
+    the operation, and how it relates to the tolerance.
