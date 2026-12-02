@@ -33,13 +33,8 @@ DAGOR works this way: the entry service sets the priority of a request,
 and every downstream request copies it. The SRE book propagates deadlines
 and criticality the same way.
 
-An item is admitted by one of two objects.
-
-- **A `Priority`** holds a tolerance and an importance. It is for work
-  that is not part of a unit. One object serves all items of one kind of
-  work.
-- **A `UnitOfWork`** holds a priority, a key and a reference time. One
-  object serves all items of one run or one request.
+Every item belongs to exactly one unit of work. An item that is not part
+of a run or a request gets a unit of its own.
 
 | On the priority | What it is | What uses it |
 | --- | --- | --- |
@@ -49,13 +44,13 @@ An item is admitted by one of two objects.
 | On the unit of work | What it is | What uses it |
 | --- | --- | --- |
 | Priority | The one priority of all the unit's items. | As above. |
-| Key | Identifies the unit. | Which work to shed inside one importance level. |
+| Shed key | A number that identifies the unit. | Which work to shed inside one importance level. |
 | Reference time | The time from which the tolerance counts. | Order, through the due time. |
+| Due time | The reference time plus the tolerance. Set once, when the unit is made. | Order. |
 
 | On the item | What it is | What uses it |
 | --- | --- | --- |
-| `prioritySource` | A reference to a priority or to a unit of work. | All of the above. |
-| Due time | Set once, when the item is made. | Order. |
+| Unit of work | A reference to the unit. | All of the above. |
 | Group | Which items can share one vendor call. | Batches. |
 | Weight | How heavy the item is. | Batches. |
 | Identity | A key for "the same work". | Sharing. |
@@ -67,17 +62,15 @@ An item is admitted by one of two objects.
 - **One unit has one due time.** Every call made for a user request
   shares the user's deadline. Every call of a background run shares the
   run's due time.
-- **An item with only a priority is its own unit.** Its tolerance counts
-  from its own submit time, and the pool sheds it alone.
+- **A lone item has its own unit.** The reference time of that unit is
+  the submit time, and the pool sheds it alone.
 - **A part with a different priority is a different unit.** A user read
   that also writes an audit record has a part that can wait. The code
   starts a second unit for that part.
-- **The due time is the rank.** The due time is the reference time plus
-  the tolerance:
+- **The due time is the rank.**
 
   ```
-  With a priority:      due time = item.submittedAt + priority.tolerance
-  With a unit of work:  due time = unit.referenceTime + unit.priority.tolerance
+  due time = unit.referenceTime + unit.priority.tolerance
   ```
 
   So a unit gives all its items one due time. The item with the earliest
@@ -87,8 +80,8 @@ An item is admitted by one of two objects.
   relative deadline give the absolute deadline.
 - **The reference time comes from the unit.** For a user request it is
   the time of the request. For periodic work it is the time of the last
-  success, and the tolerance is the freshness target. Work with no unit
-  uses the submit time.
+  success, and the tolerance is the freshness target. For a lone item it
+  is the submit time.
 - **A retry belongs to the same unit.** It keeps the key, the reference
   time and the priority, with no rule of its own.
 - **Shared work serves several units.** See the open point on sharing.
@@ -130,17 +123,17 @@ Which clock gives the due time is not decided. The facts:
   this section said that a shared pool compares due times. That was
   wrong.
 
-A proposal: every time on an item is a monotonic time, as in PR 17. The
-dispatcher reads the wall clock once, to get the offset between the two
-clocks. It uses the offset to convert a unit's reference time when it
-makes an item. Then:
+A proposal: every time in the scheduling package is a monotonic time, as
+in PR 17. The clock converts a wall-clock time to a monotonic time, with
+an offset that it reads once. The code that makes a unit converts a
+wall-clock reference time before it passes it. Then:
 
-- A `Priority` item's due time is its monotonic submit time plus its
-  tolerance. It is exact, for a tolerance of 1 ms too.
-- A unit's due time has the error of the conversion: the difference
-  between the clocks of the two processes, usually a few milliseconds.
-  This matters only for a unit that crosses processes and has a tolerance
-  of that size.
+- A unit that is made in the process has an exact due time, for a
+  tolerance of 1 ms too. A lone item's unit is such a unit.
+- A unit whose reference time comes from another process has the error
+  of the conversion: the difference between the clocks of the two
+  processes, usually a few milliseconds. This matters only for a unit
+  with a tolerance of that size.
 
 ### Lines
 
@@ -302,10 +295,13 @@ the unit has a key.
 
 - **The code that starts the unit supplies the key.** For a background
   run it is the Temporal workflow ID. For calls made for a user request
-  it is the request ID. An item with only a `Priority` has no key and is
-  its own unit.
-- **The pool computes the hash,** from the key and a salt that the pool
-  owns. All processes then use the same salt, and the pool can change it.
+  it is the request ID. A lone item's unit gets a random key.
+- **The unit holds the key as a number,** the shed key. A string key is
+  hashed to a number once, when the unit is made.
+- **The pool mixes the shed key with a salt that the pool owns.** All
+  processes then use the same salt, and the pool can change it. The mix
+  must spread keys evenly, because a caller can pass numbers that are in
+  sequence.
 - **A retry keeps its key,** because it belongs to the same unit. With a
   new key for each attempt, a shed run could retry until its hash passes
   the threshold. The workflow ID stays the same across activity retries.
@@ -392,7 +388,7 @@ depends on the number of items and on the weight of each.
   the call time is in proportion to it.
 
 Two settings belong to the group, because they are facts about the vendor
-operation. See "The group and the priority source are objects on the item".
+operation. See "The group and the unit of work are objects on the item".
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -437,7 +433,7 @@ needs several units from the second in one request. That case has the
 starvation problems of large requests, and the sketch does not take it
 on: such items do not share calls.
 
-### The group and the priority source are objects on the item
+### The group and the unit of work are objects on the item
 
 ```ts
 class Group {
@@ -464,27 +460,42 @@ class Priority {
 }
 
 class UnitOfWork {
+  readonly shedKey: number;
   readonly priority: Priority;
-  // Identifies the unit for the shed hash.
-  readonly key: string;
   readonly referenceTime: number;
+  // Set in the constructor: referenceTime + priority.tolerance.
+  readonly dueTime: number;
 
-  constructor(options: {
-    priority: Priority;
-    key: string;
-    referenceTime: number;
-  });
+  constructor(key: string | number, priority: Priority, referenceTime: number);
 }
 
 class Item<Input, Result> {
   readonly input: Input;
-  readonly submittedAt: number;
   readonly group: Group;
-  readonly prioritySource: Priority | UnitOfWork;
-  // Set in the constructor, with one test of `prioritySource`.
-  readonly dueTime: number;
+  readonly unitOfWork: UnitOfWork;
   // Also: weight, identity.
 }
+```
+
+A submission names its unit, or leaves it to the dispatcher:
+
+```ts
+const dispatcher = createDispatcher({
+  // Called for a submission that has no unit of work.
+  makeUnitOfWork: (input) => unitOfWorkContext.getStore() ?? loneUnit(input),
+  // ...
+});
+
+// When a request or a run starts:
+unitOfWorkContext.enterWith(
+  new UnitOfWork(requestId, priority, referenceTime ?? dispatcher.clock.now()),
+);
+
+// Inside the request:
+dispatcher.submit({ input });
+
+// Rare: a part of the work that has a different priority.
+dispatcher.submit({ input, unitOfWork: auditUnit });
 ```
 
 - **`groupOf(input)` returns a `Group`.** The facts about the vendor
@@ -499,35 +510,32 @@ class Item<Input, Result> {
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
   object with six fields takes 88 bytes, and 96 bytes with one more
   reference.
-- **The item holds `prioritySource`.** One reference gives the item its
-  priority, and, for an item of a unit, its key and reference time.
-- **The item holds its due time.** A `Priority` cannot give it: a shared
-  `Priority` does not know an item's submit time. The item's constructor
-  computes it once, with the one test of the type that the design needs.
-  The field costs about 24 bytes for each item, because a time in
-  milliseconds is not a small integer.
-- **A `Priority` is made once for each kind of work.** Every item of
-  that kind holds it.
-- **A `UnitOfWork` is made once for each run or request,** by the code
-  that starts it. It reaches the inner code the way the monorepo's
-  workload does today: through `AsyncLocalStorage`, or from the Temporal
-  activity context.
-- **Each argument of the `UnitOfWork` constructor is required.** A unit
-  with no key or no reference time has no meaning: that case is a
-  `Priority`.
-- **The key is a value, not the object.** The pool hashes the key to
-  decide which units to shed. The hash must be the same in every process
-  that makes calls for the unit, and after a retry that makes a new
-  object. An object's identity gives neither. So the key is a required
-  string.
-- **Other code that reads `prioritySource` does not test its type.** Both
-  classes answer the same questions: the tolerance, the importance, and
-  the shed key or none. So `UnitOfWork` has getters for the tolerance and
-  the importance of its priority, and `Priority` has a shed key that is
-  always `undefined`. The type block above does not show these.
-- **Lines do not compare these objects by reference.** They use the tolerance
-  and the importance level, which are values. The shed check uses
-  the key.
+- **The item holds its unit of work.** One reference gives the item its
+  priority, its shed key and its due time. The item has no priority and
+  no due time of its own.
+- **A unit of work is required.** No item has only a priority. So no code
+  tests which kind of object an item holds, and the pool always has a
+  shed key.
+- **`makeUnitOfWork` supplies the unit for a submission that names
+  none.** The usual form reads the unit of the current request or run
+  from `AsyncLocalStorage`. Then inner code does not choose a priority.
+- **A lone item gets a new unit,** with a random key and the submit time
+  as its reference time. `makeUnitOfWork` gets the input, so it can
+  choose the priority from it.
+- **Each argument of the `UnitOfWork` constructor is required.**
+- **The key is a value, not the object.** The shed decision must be the
+  same in every process that makes calls for the unit, and after a retry
+  that makes a new object. An object's identity gives neither.
+- **The dispatcher exposes its clock.** The code that makes a unit needs
+  the same clock for the reference time. A reference time from the wall
+  clock, such as a last success time, must be converted first. See "The
+  clock".
+- **`submittedAt` may go.** A lone item's submit time is its unit's
+  reference time. For an item of a larger unit, the submit time is
+  needed only to measure how long the item waited. Whether to keep it
+  depends on the design of timeouts.
+- **Lines do not compare these objects by reference.** They use the
+  tolerance and the importance level, which are values.
 - **Inner code can use a different unit, but this must be rare and
   visible.** The usual case is a part of the work that can wait.
 - **The weight and the identity stay on each item,** because they differ
@@ -561,8 +569,8 @@ primitive.
 This replaces the `keyOf(context)` that PR 17's plan and
 [queue-aware-admission.md](./queue-aware-admission.md) list. That
 function existed so that a context could be an object that holds a
-priority. Now the item's `prioritySource` gives the priority, and the
-group has its own `key`.
+priority. Now the item's unit of work gives the priority, and the group
+has its own `key`.
 
 #### The operation name is not on the group
 
@@ -578,8 +586,8 @@ name.
 
 ## The seam between the dispatcher and the admitter
 
-The rank of an item is its due time, `Item.dueTime`. No `rankOf` option
-exists: the item's `prioritySource` and the clock give the due time.
+The rank of an item is the due time of its unit of work. No `rankOf`
+option exists.
 
 The waiting set can then put the most urgent items of a lane into the
 earliest batch. The dispatcher tells the admitter what each lane wants,
