@@ -38,8 +38,8 @@ of a run or a request gets a unit of its own.
 
 | On the priority | What it is | What uses it |
 | --- | --- | --- |
-| Tolerance | The fixed wait that this work accepts, in milliseconds. | Order, through the due time. Headroom. Lines. |
-| Importance | A level from a small shared list. | Floors and shedding. Lines. |
+| Tolerance | The fixed wait that this work accepts, in milliseconds. | Order, through the due time. Headroom. Lanes. |
+| Importance | A level from a small shared list. | Floors and shedding. Lanes. |
 
 | On the unit of work | What it is | What uses it |
 | --- | --- | --- |
@@ -94,7 +94,7 @@ of a run or a request gets a unit of its own.
   hour late has an early due time, but its tolerance is still long. That
   is why the tolerance, not the due time, gives access to headroom.
 - **Tolerance is only a number.** There are no named classes and no
-  shared list of boundaries. See "Lines".
+  shared list of boundaries. See "Lanes".
 - **A fixed external deadline needs a unit of work.** For work such as
   "sync before the 9:00 shift", the due time is given. A `UnitOfWork`
   expresses it: the reference time is the deadline minus the tolerance.
@@ -135,15 +135,15 @@ wall-clock reference time before it passes it. Then:
   processes, usually a few milliseconds. This matters only for a unit
   with a tolerance of that size.
 
-### Lines
+### Lanes
 
-Items wait in lines. A line is:
+Items wait in lanes. A lane is:
 
 - a group;
 - a tolerance segment; and
 - an importance level.
 
-A line keeps apart items that a pool treats differently. A pool treats
+A lane keeps apart items that a pool treats differently. A pool treats
 tolerances differently only at its headroom threshold. So the boundaries
 of the tolerance segments are the headroom thresholds of the pools that
 the group draws on.
@@ -152,21 +152,32 @@ the group draws on.
 - Two pools with thresholds at 4 s and 60 s give three.
 - A threshold can be any value. No grid of allowed values exists.
 - The dispatcher gets the thresholds from the admitter when it is
-  constructed. A threshold cannot change later, because the lines would
+  constructed. A threshold cannot change later, because the lanes would
   have to be split again.
-- Lines are made when the first item arrives and dropped when empty, as
-  PR 17's lanes are. So the cost follows the lines that hold items.
+- A lane is made when its first item arrives and dropped when it is
+  empty, as in PR 17. So the cost follows the lanes that hold items.
 
-Importance also splits lines, because a pool gives room first to waiting
+Importance also splits lanes, because a pool gives room first to waiting
 work that is under its floor. The levels are a short fixed list.
 
-Without lines by tolerance, an overdue long-tolerance item would be first
+Without lanes by tolerance, an overdue long-tolerance item would be first
 in its group, and a short-tolerance item behind it could not show the pool
 that it qualifies for headroom.
 
 An earlier version of this sketch had three named tolerance classes
 (interactive, prompt, background), taken from the monorepo's three
-partitions. Lines at the pools' thresholds replace them.
+partitions. Lanes at the pools' thresholds replace them.
+
+**The term.** PR 17 has lanes already: a lane is the queue of one group,
+and the lane's context is the group. This sketch keeps the term and the
+code, with a finer key. So a group has several lanes, and the sketch
+says "the lanes of a group" for that level. What the dispatcher passes to
+the admitter for a lane is the group, with the lane's tolerance segment
+and importance level.
+
+[queue-aware-admission.md](./queue-aware-admission.md) uses "line" for a
+different thing: the requests in one admitter that need the same cells.
+This sketch does not use "line".
 
 ### Importance and the rest
 
@@ -201,8 +212,8 @@ each pool treats the call.
 - **The priority never selects the pool.** The partition of the older
   design is gone: an item does not select a cell in advance. The pool's
   rules decide which part of its room a call can use.
-- **The admitter finds a group's pools once,** when a line of the group
-  is made, and keeps them on the line.
+- **The admitter finds a group's pools once,** when a lane of the group
+  is made, and keeps them on the lane.
 - **The group carries the data that the functions read,** such as the
   site, in its arguments. See "The group and the unit of work are objects
   on the item".
@@ -341,9 +352,9 @@ from the least tolerant item in the call.
 1. **A group is technical only.** It says which items can share one
    vendor call: those with the same operation and the same arguments. It
    does not include tolerance or importance.
-2. **Each item causes a call from its own line.** The items of one line
+2. **Each item causes a call from its own lane.** The items of one lane
    form calls together, in due-time order. The pool sees each call with
-   the line's importance level, and with the shortest tolerance and the
+   the lane's importance level, and with the shortest tolerance and the
    earliest due time among its items.
 3. **Each call has a weight budget.** The budget bounds how long the call
    runs, and how many items one failure affects when the vendor cannot
@@ -351,8 +362,8 @@ from the least tolerant item in the call.
    the number of items. See "Weight". How the budget is set is not
    decided: see the open points.
 4. **Spare room is filled when the call starts.** The fill comes from the
-   same group, from the group's other lines, in due-time order. An item
-   that rides leaves its own line, so its line wants fewer calls. A rider
+   same group, from the group's other lanes, in due-time order. An item
+   that rides leaves its own lane, so its lane wants fewer calls. A rider
    must not make the call too heavy for the least tolerant item in it.
 5. **A call does not wait to fill.** The waiting set picks the items when
    the permit arrives. With spare room in the pool, calls go out small
@@ -540,8 +551,8 @@ dispatcher.submit(writeAudit.with(), record, { unitOfWork: auditUnit });
   operation and equal arguments are equal values. Making the same group
   twice is harmless.
 - **The arguments are JSON.** `with` computes their canonical string
-  once. The waiting set finds the lane by the operation's identity and
-  that string. An operation with no arguments has one group.
+  once. The waiting set finds the lanes of a group by the operation's
+  identity and that string. An operation with no arguments has one group.
 - **Capacity functions read typed data:** `keyOf: (group) =>
   group.args.site`.
 - **The operation owns the function that runs a call.** `invoke` gets
@@ -586,7 +597,7 @@ dispatcher.submit(writeAudit.with(), record, { unitOfWork: auditUnit });
   reference time. For an item of a larger unit, the submit time is
   needed only to measure how long the item waited. Whether to keep it
   depends on the design of timeouts.
-- **Lines do not compare these objects by reference.** They use the
+- **Lanes do not compare these objects by reference.** They use the
   tolerance and the importance level, which are values.
 - **Inner code can use a different unit, but this must be rare and
   visible.** The usual case is a part of the work that can wait.
@@ -653,7 +664,7 @@ type Admitter<Context> = {
 ```
 
 A call takes the due time of its most urgent item. The dispatcher can
-open one handle for each line. The line's importance level then belongs
+open one handle for each lane. The lane's importance level then belongs
 to the handle. The sketch does not yet show that, and the form of this
 seam is not decided: see the open points.
 
@@ -725,7 +736,7 @@ in one pool, or does so on the client side of a vendor limit.
    tolerance in the call, which needs weights in time.
 10. **What the dispatcher tells the admitter.** Two options. The whole
     list of wanted calls with their ranks, as `setWanted` shows. Or one
-    head for each line: the earliest due time, with a new head after each
+    head for each lane: the earliest due time, with a new head after each
     grant. The first needs the waiting set to pack calls before they
     start, which is costly when budgets depend on the items. The second
     moves timeouts from the admitter to the waiting set.
