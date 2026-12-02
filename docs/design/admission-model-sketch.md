@@ -81,8 +81,9 @@ An item is admitted by one of two objects.
   ```
 
   So a unit gives all its items one due time. The item with the earliest
-  due time goes first. All due times are in milliseconds, so different
-  types of work compare directly.
+  due time goes first. All due times are wall-clock times in
+  milliseconds, so different types of work compare directly, in one
+  process and between processes. See "The clock".
   Real-time scheduling uses the same primitives: a release time and a
   relative deadline give the absolute deadline.
 - **The reference time comes from the unit.** For a user request it is
@@ -107,6 +108,33 @@ An item is admitted by one of two objects.
   expresses it: the reference time is the deadline minus the tolerance.
   The tolerance still decides access to headroom. No known work needs
   this today.
+
+### The clock
+
+The dispatcher gets its clock by injection. It does not read a global
+clock.
+
+- **Due times are wall-clock times,** in milliseconds since the epoch. A
+  reference time such as a last success time or a request time is a
+  wall-clock time. A shared pool also compares the due times of several
+  processes. A reading of `performance.now()` can do neither, because its
+  origin is the start of the process.
+- **Durations use the monotonic clock.** Examples are how long an item
+  waited and how long a call ran. `submittedAt` stays a monotonic time,
+  as in PR 17. So an item holds two times from two clocks, and the
+  `PerformanceNow` tag of PR 17 keeps them apart.
+- **Timers use the same injected clock,** so that a test can drive all of
+  them.
+
+PR 17's dispatcher takes `now: () => number`, with `performance.now()` as
+the default. The monorepo has a `ClockService`
+(`packages/utils/src/reliability/clock-service.ts`) with the three
+parts: `now()` for the wall clock, `monotonicNowMs()`, and `setTimeout`.
+It also has a fake for tests. It can move into the scheduling package and
+replace the `now` option.
+
+Clocks of two processes differ by a few milliseconds. That is small
+against tolerances of seconds, so the sketch accepts it.
 
 ### Lines
 
@@ -317,11 +345,12 @@ depends on the number of items and on the weight of each.
 - **A call has a weight:**
 
   ```
-  call weight = heaviest item + (sum of all items ÷ parallelism)
+  call weight = heaviest item + (sum of the other items ÷ parallelism)
   ```
 
   This is the worst case for a vendor that processes `parallelism` items
-  at a time: the heaviest item starts last.
+  at a time: the heaviest item starts last, after the others. A call with
+  one item weighs exactly that item's weight.
 - **The call weight must stay within the call's budget.** The rule is
   the same for every item in the call. A rider has no separate rule.
 - **An item that alone exceeds the budget goes alone.** A weight of
@@ -521,15 +550,8 @@ name.
 
 ## The seam between the dispatcher and the admitter
 
-Because rank belongs to the item, the waiting set computes it:
-
-```ts
-// On the waiting set. The default is the submit time.
-rankOf?: (input: Input, submittedAt: number) => number;
-```
-
-The rank is the due time. It comes from the item's `prioritySource`, so a
-submitter does not write this function.
+The rank of an item is its due time, `Item.dueTime`. No `rankOf` option
+exists: the item's `prioritySource` and the clock give the due time.
 
 The waiting set can then put the most urgent items of a lane into the
 earliest batch. The dispatcher tells the admitter what each lane wants,
