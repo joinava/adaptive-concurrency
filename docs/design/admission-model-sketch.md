@@ -295,9 +295,17 @@ vendor operation:
 
 A person sets `parallelism`. To make that possible, the package publishes
 four values for each call: the item count, the weight sum, the heaviest
-weight, and the call time. A plot shows whether the time follows the sum
-or the heaviest item. The same values show whether `weightOf` is a good
-estimate.
+weight, and the call time. The values separate the two unknowns, `weightOf`
+and `parallelism`, only in this order:
+
+1. Calls with one item check `weightOf`. Their time does not depend on
+   `parallelism`, so it should be in proportion to the weight.
+2. Calls with several items then give `parallelism`: whether the time
+   follows the sum or the heaviest item.
+
+A poor fit on calls with several items alone can come from either
+unknown. Calls with one item are common when the pool has spare room,
+because calls then go out small.
 
 Later options, not in the sketch:
 
