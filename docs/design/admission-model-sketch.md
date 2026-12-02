@@ -465,7 +465,7 @@ on: such items do not share calls.
 
 ```ts
 // A vendor operation. One call of it takes one or more items.
-class Operation<Args extends JsonObject | undefined, Input, Result> {
+class Operation<Args, Input, Result> {
   // How many items of one call the vendor processes at a time. Default 1.
   readonly parallelism: number;
   // The most items that the vendor accepts in one call. Default 20, the
@@ -482,6 +482,11 @@ class Operation<Args extends JsonObject | undefined, Input, Result> {
     parallelism?: number;
     maxBatchSize?: number;
     weightOf?: (input: Input) => number;
+    // Gives the string that identifies the arguments. Optional when the
+    // arguments are JSON: the default is their canonical string. Required
+    // by the type when they are not, for example when they hold a
+    // database transaction.
+    argsKeyOf?: (args: Args) => string;
   });
 
   // The only way to make a group.
@@ -493,6 +498,7 @@ class Operation<Args extends JsonObject | undefined, Input, Result> {
 class BoundOperation<Args, Input, Result> {
   readonly operation: Operation<Args, Input, Result>;
   readonly args: Args;
+  readonly argsKey: string; // computed once, by `with`
 }
 
 const getVisits = new Operation({
@@ -564,9 +570,20 @@ dispatcher.submit(writeAudit.with(), record, { unitOfWork: auditUnit });
 - **`with` is the only way to make a group.** Two groups with the same
   operation and equal arguments are equal values. Making the same group
   twice is harmless.
-- **The arguments are JSON.** `with` computes their canonical string
-  once. The waiting set finds the lanes of a group by the operation's
-  identity and that string. An operation with no arguments has one group.
+- **The arguments can be any value.** `with` computes their key once.
+  The waiting set finds the lanes of a group by the operation's identity
+  and that key. An operation with no arguments has one group.
+- **The operation says how to make the key,** with `argsKeyOf`. For JSON
+  arguments the default is their canonical string. The monorepo needs
+  more: a loader's slice key can include a database transaction, and it
+  uses `getIdForTrx(trx)` for that part.
+- **Two groups with the same key can hold different argument objects,**
+  for example two actor objects with the same ID. A call gets the
+  arguments of one of its items' groups. The monorepo's loaders work this
+  way today. So `argsKeyOf` must cover every part that `invoke` reads.
+- **A key from `argsKeyOf` can be local to the process.** That is safe,
+  because a shared pool never reads it. A capacity maps the group to a
+  pool by the arguments themselves.
 - **Capacity functions read typed data:** `keyOf: (group) =>
   group.args.site`.
 - **The operation owns the function that runs a call.** `invoke` gets
@@ -621,13 +638,13 @@ dispatcher.submit(writeAudit.with(), record, { unitOfWork: auditUnit });
 #### How groups compare
 
 Groups compare by reference in PR 17: the group is a `Map` key. Here a
-group compares by its operation's identity and the canonical string of
-its arguments. No table of groups exists, and a group object lives as
+group compares by its operation's identity and the key of its
+arguments. No table of groups exists, and a group object lives as
 long as the items that hold it.
 
 The TC39 composites proposal would let the arguments be a composite value
-that `Map` compares by its parts. The canonical string then goes away,
-and the call sites do not change.
+that `Map` compares by its parts. The default key then goes away, and
+the call sites do not change.
 
 This replaces the `keyOf(context)` that PR 17's plan and
 [queue-aware-admission.md](./queue-aware-admission.md) list. That
