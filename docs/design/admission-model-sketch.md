@@ -17,9 +17,9 @@ cells. Three things do not fit that model.
 2. **Rank arrives too late.** The admitter assigns the rank. The waiting set
    builds batches before that, so it cannot put urgent items into earlier
    batches.
-3. **Cells differ in kind.** A limit that one process owns and estimates can
-   be passed for a short time. A vendor limit, or a limit that processes
-   share, cannot. The current design treats both the same.
+3. **Capacities differ in who sees the demand.** One process sees all the
+   demand on a limit that it owns. No process sees all the demand on a
+   limit that processes share. The current design treats both the same.
 
 ## What an item carries
 
@@ -44,7 +44,7 @@ An item is admitted by one of two objects.
 | On the priority | What it is | What uses it |
 | --- | --- | --- |
 | Tolerance | The fixed wait that this work accepts, in milliseconds. | Order, through the due time. Headroom. Lines. |
-| Importance | A level from a small shared list. | Floors and shedding. |
+| Importance | A level from a small shared list. | Floors and shedding. Lines. |
 
 | On the unit of work | What it is | What uses it |
 | --- | --- | --- |
@@ -80,8 +80,9 @@ An item is admitted by one of two objects.
   With a unit of work:  due time = unit.referenceTime + unit.priority.tolerance
   ```
 
-  So a unit gives all its items one due time. The item with the earliest due time goes first. All due
-  times are in milliseconds, so different types of work compare directly.
+  So a unit gives all its items one due time. The item with the earliest
+  due time goes first. All due times are in milliseconds, so different
+  types of work compare directly.
   Real-time scheduling uses the same primitives: a release time and a
   relative deadline give the absolute deadline.
 - **The reference time comes from the unit.** For a user request it is
@@ -89,21 +90,24 @@ An item is admitted by one of two objects.
   success, and the tolerance is the freshness target. Work with no unit
   uses the submit time.
 - **A retry belongs to the same unit.** It keeps the key, the reference
-  time and the importance, with no rule of its own.
+  time and the priority, with no rule of its own.
 - **Shared work serves several units.** See the open point on sharing.
 - **Periodic work needs the last success time.** With the submit time,
   each firing of a schedule starts a new clock. A refresh that has failed
   for three hours then ranks the same as one that succeeded 15 minutes
-  ago. The submitter must keep the last success time for each unit of
-  periodic work.
+  ago. The submitter must keep the last success time for each schedule,
+  and use it as the reference time of each run.
 - **Tolerance does not change while an item waits.** A refresh that is one
   hour late has an early due time, but its tolerance is still long. That
   is why the tolerance, not the due time, gives access to headroom.
 - **Tolerance is only a number.** There are no named classes and no
   shared list of boundaries. See "Lines".
-- **A fixed external deadline does not fit.** For work such as "sync
-  before the 9:00 shift", the due time is the primitive. No known work
-  needs this today.
+- **A fixed external deadline needs a unit of work.** For work such as
+  "sync before the 9:00 shift", the due time is given. A `UnitOfWork`
+  expresses it: the reference time is the deadline minus the tolerance.
+  The tolerance still decides access to headroom. No known work needs
+  this today.
+
 ### Lines
 
 Items wait in lines. A line is:
@@ -129,9 +133,9 @@ the group draws on.
 Importance also splits lines, because a pool gives room first to waiting
 work that is under its floor. The levels are a short fixed list.
 
-Without lines by tolerance, an overdue background item would be first in
-its group, and an interactive item behind it could not show the pool that
-it qualifies for headroom.
+Without lines by tolerance, an overdue long-tolerance item would be first
+in its group, and a short-tolerance item behind it could not show the pool
+that it qualifies for headroom.
 
 An earlier version of this sketch had three named tolerance classes
 (interactive, prompt, background), taken from the monorepo's three
@@ -164,11 +168,12 @@ A pool reserves room in two ways.
 
 | Reserved room | Purpose | Who can use it |
 | --- | --- | --- |
-| Headroom | Keeps a unit free, so that short-tolerance work does not wait for a long call to end. | Calls with a tolerance up to the pool's threshold. |
+| Headroom | Keeps a unit of room free, so that short-tolerance work does not wait for a long call to end. | Calls with a tolerance up to the pool's threshold. |
 | Floor | Guarantees that urgent traffic cannot take all the room from work that must happen. | Work at or above an importance level. |
 
-Today's `PartitionedStrategy` gives both from one label: the 60% share is
-headroom for latency-sensitive work, and the two 20% shares are floors.
+Today the monorepo gets both from one label. It configures
+`PartitionedStrategy` with three partitions: the 60% share is headroom
+for latency-sensitive work, and the two 20% shares are floors.
 Burst caps (`maxBurstMultiplier`) are a rough form of headroom.
 
 ### How a pool enforces its rules
@@ -239,13 +244,14 @@ the unit has a key.
 
 - **The code that starts the unit supplies the key.** For a background
   run it is the Temporal workflow ID. For calls made for a user request
-  it is the request ID. An item whose unit has no key is its own unit.
+  it is the request ID. An item with only a `Priority` has no key and is
+  its own unit.
 - **The pool computes the hash,** from the key and a salt that the pool
   owns. All processes then use the same salt, and the pool can change it.
 - **A retry keeps its key,** because it belongs to the same unit. With a
   new key for each attempt, a shed run could retry until its hash passes
-  the threshold. The workflow ID stays
-  the same across activity retries. The run ID and the attempt ID do not.
+  the threshold. The workflow ID stays the same across activity retries.
+  The run ID and the attempt ID do not.
 
 ### Shedding and batches
 
@@ -301,7 +307,7 @@ from the least tolerant item in the call.
 ### Weight
 
 A count of items is not enough, because items differ in weight. One heavy
-background item can slow an interactive call. Also, a vendor can accept
+long-tolerance item can slow a short-tolerance call. Also, a vendor can accept
 more items in one call than it processes in parallel. So the call's time
 depends on the number of items and on the weight of each.
 
@@ -322,11 +328,11 @@ depends on the number of items and on the weight of each.
   `Infinity` therefore marks an item that must not share a call.
 - **The budget and the weights use one unit.** Expected time alone, in
   milliseconds, is the most useful unit: the budget can then come from
-  the tolerance. A count of records is easier to
-  estimate and works if the call time is in proportion to it.
+  the tolerance. A count of records is easier to estimate and works if
+  the call time is in proportion to it.
 
 Two settings belong to the group, because they are facts about the vendor
-operation. See "The group and the unit of work are objects on the item".
+operation. See "The group and the priority source are objects on the item".
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -352,7 +358,7 @@ Later options, not in the sketch:
 - Learn the parallelism, or the whole relation of call time to weight,
   from those values.
 - A limit on how far riders can raise the call weight, as a fraction of
-  the budget, if riders slow interactive calls too much.
+  the budget, if riders slow short-tolerance calls too much.
 - A limit on the item count of a call, apart from weight, to bound
   how many items one failure affects.
 - After a failed batch is split and retried, mark the item that failed
@@ -374,7 +380,7 @@ needs several units from the second in one request. That case has the
 starvation problems of large requests, and the sketch does not take it
 on: such items do not share calls.
 
-### The group and the unit of work are objects on the item
+### The group and the priority source are objects on the item
 
 ```ts
 class Group {
@@ -434,11 +440,11 @@ class Item<Input, Result> {
 - **The item holds its group.** The group stays reachable after the item
   starts, for `invoke`, for the published values, and for a sharing
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
-  object with the six fields of `Item` takes 88 bytes, and 96 bytes with
-  one more reference.
+  object with six fields takes 88 bytes, and 96 bytes with one more
+  reference.
 - **The item holds `prioritySource`.** One reference gives the item its
   priority, and, for an item of a unit, its key and reference time.
-- **The item holds its due time.** Neither class can give it: a shared
+- **The item holds its due time.** A `Priority` cannot give it: a shared
   `Priority` does not know an item's submit time. The item's constructor
   computes it once, with the one test of the type that the design needs.
   The field costs about 24 bytes for each item, because a time in
@@ -459,7 +465,9 @@ class Item<Input, Result> {
   string.
 - **Other code that reads `prioritySource` does not test its type.** Both
   classes answer the same questions: the tolerance, the importance, and
-  the shed key or none.
+  the shed key or none. So `UnitOfWork` has getters for the tolerance and
+  the importance of its priority, and `Priority` has a shed key that is
+  always `undefined`. The type block above does not show these.
 - **Lines do not compare these objects by reference.** They use the tolerance
   and the importance level, which are values. The shed check uses
   the key.
@@ -496,8 +504,8 @@ primitive.
 This replaces the `keyOf(context)` that PR 17's plan and
 [queue-aware-admission.md](./queue-aware-admission.md) list. That
 function existed so that a context could be an object that holds a
-priority. Now the priority is on the item's unit of work, and the group
-has its own `key`.
+priority. Now the item's `prioritySource` gives the priority, and the
+group has its own `key`.
 
 #### The operation name is not on the group
 
@@ -520,7 +528,7 @@ Because rank belongs to the item, the waiting set computes it:
 rankOf?: (input: Input, submittedAt: number) => number;
 ```
 
-The rank is the due time. It comes from the item's unit of work, so a
+The rank is the due time. It comes from the item's `prioritySource`, so a
 submitter does not write this function.
 
 The waiting set can then put the most urgent items of a lane into the
@@ -560,7 +568,7 @@ reframing changes the options.
 - **In an owned pool, a claim is enough.** A claim sets no room aside. It
   blocks only the requests behind its owner. A more urgent request can
   still take the room. Kubernetes `nominatedNodeName` works this way.
-- **In a hard or shared pool, the pool holds the reservation,** because
+- **In a shared pool, the pool holds the reservation,** because
   only the pool sees all processes. A more urgent request can take a
   reservation from a less urgent one.
 
@@ -596,8 +604,11 @@ in one pool, or does so on the client side of a vendor limit.
    times and importance. One option: the linked items race, so the call
    that starts first serves both. The shed check must then pass if any
    of the units passes. How this works with batching is not clear.
-2. **Retries.** The model has no retry budget. See the discussion of SRE
-   retry budgets.
+2. **Retries.** The model has no retry budget. The SRE book limits
+   retries to 10% of a client's requests, and retries at one layer only.
+   The monorepo retries a call up to 12 times, and Temporal retries the
+   activity on top. A refusal by the admitter must state its cause, so
+   that a wrapper does not retry work that was shed.
 3. **Numbers that compare across processes.** Due times compare if every
    submitter derives them the same way. Importance levels need one shared
    list.
