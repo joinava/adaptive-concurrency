@@ -1287,6 +1287,52 @@ Open questions, which come before the choice of what the level drives:
     exact answer needs a plan over several jobs, which is the hard
     problem. A margin for risk is the practical form.
 
+#### The two shapes of the ideal model, as formulas
+
+This states the ideal model in one frame: the value of a unit as a
+function of its start time. `t` is the time since the reference time.
+Importance is an amount here, which only the ideal model needs. This
+form replaces the steps through levels of the rule above with straight
+lines.
+
+A request, with importance `I`, due time `D`, expiry `E` and a slope `m`
+before the due time (`m × D < I`):
+
+| Range of `t` | Value |
+| --- | --- |
+| 0 to `D` | `I − m × t` |
+| `D` to `E` | `(E − t) × (I − m × D) ÷ (E − D)` |
+| after `E` | 0. Drop the unit. |
+
+A refresh, with a hinge time `H`, a slope `m` before the hinge, and a
+harm `K` that it reaches at the time `C` ("critical at"):
+
+| Range of `t` | Value |
+| --- | --- |
+| 0 to `H` | `−m × t` |
+| after `H` | `−m × t − n × (t − H)`, with `n = (K − m × C) ÷ (C − H)` |
+
+Notes:
+
+- The value of a refresh is zero or negative, and it falls with no
+  bound. Zero means "refreshed at once". A negative value is the harm
+  that the stale data has done. The same formulas with a plus sign give
+  the loss.
+- `C` is not a point where the shape changes. It only sets the second
+  slope. The shape changes at `H`.
+- `K` is an amount, as `I` is. So a request and a refresh compare with
+  no conversion: at `C`, the refresh has done as much harm as the loss
+  of one request of importance `K`.
+- The cost rates are constants: `m` and then a steeper rate, for both
+  shapes. A refresh with these rates says "data older than `H` costs
+  more for each moment". A cost rate that grows with age, as in the
+  Kadota rule, needs a curve.
+- With `m = 0`, a refresh gains nothing from a start before `H`. With
+  `m > 0`, an idle pool refreshes without pause, unless a start has a
+  least cost.
+- Each shape has four values. A convention for `m` leaves three for
+  each: an amount, a first time and an end time.
+
 #### What the literature says about these questions
 
 A second review looked at scheduling with time-value functions. The
