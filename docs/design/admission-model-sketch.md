@@ -738,6 +738,207 @@ us, and we need the second axis.
 No source that we read keys headroom by tolerance and floors by importance
 in one pool, or does so on the client side of a vendor limit.
 
+## The largest problems, and what the literature does
+
+This section records an exploration. It decides nothing. The sections
+above still state the sketch as it was before the exploration.
+
+### What holds in the simple case
+
+One pool, with enough room over time:
+
+- The pool starts the work with the earliest due time first.
+- Headroom keeps room free for short-tolerance work. It protects that
+  work only up to its size.
+- When room is short for a sustained time, the pool sheds the least
+  important work first.
+
+So tolerance answers "who goes first when there is room?", and importance
+answers "what is dropped when there is not?". The problems below start
+where this stops.
+
+### Problem 1: an overdue backlog
+
+After a vendor outage, much work is past its due time. Earliest-due-first
+order then runs the oldest work first. New work waits behind it and
+becomes late too, so the pool stays late long after the outage ends. Work
+with a long tolerance that is far overdue also sorts ahead of new
+short-tolerance work, once headroom is full.
+
+The sketch says only that this order "fails in that state". It does not
+say what the pool does with late work.
+
+What the literature does:
+
+- **Services do not run the oldest work first under a standing queue.**
+  Amazon moves old work to a separate backlog queue and works through it
+  "only after we're caught up on the live queue". Facebook serves the
+  newest request first once a queue forms.
+- **Real-time databases bound the set that runs in due-time order.**
+  Adaptive Earliest Deadline (Haritsa, Livny, Carey) keeps that set as
+  large as it can finish on time, and finds the size by feedback. Work
+  outside the set runs behind it.
+- **Late work gets one of three treatments.** Drop it (D3, PDQ, CoDel,
+  and every firm-deadline scheduler). Demote it behind on-time work
+  (Constant Bandwidth Server, Amazon's backlog queue). Promote it, with a
+  bound (Linux `mq-deadline`). Promotion without a bound is the risky
+  one after an outage.
+- **Recovery is a question of rate.** A backlog drains at the capacity
+  minus the load of new work. Amazon states that an hour of outage needs
+  double capacity for an hour to recover in an hour. A vendor limit gives
+  us no extra capacity, so catch-up takes room from new work or takes
+  a long time.
+
+### Problem 2: lateness means different things
+
+The priority has a tolerance and an importance. It does not say what
+lateness does to the work. Three cases exist:
+
+- A user request: the value goes to zero. Drop it.
+- A periodic refresh: one late run replaces all the runs that it missed,
+  and the need grows with staleness.
+- A write that must happen: keep it, however late.
+
+What the literature does:
+
+- **Each type of work states an expiry.** Services check the deadline
+  again when the work leaves the queue, and drop what expired.
+- **Periodic schedulers merge missed runs into one.** Kubernetes CronJob,
+  Temporal schedules (`Skip`), Airflow (`catchup=False`) and Quartz
+  (`FIRE_ONCE_NOW`) all do this by default. None drops a refresh because
+  it is late.
+- **Staleness is measured against the period.** Work on age of
+  information (Kadota and others) finds that "most stale first" is best
+  only when all streams have equal weight and equal chance of success.
+  An item that will probably fail again should not hold the head.
+- **Real-time theory keeps one pending instance for each stream** and
+  takes urgency from the history of misses (skip-over, (m,k)-firm).
+
+### Problem 3: importance against due time
+
+Which is kept, and which runs first: important work that is far overdue,
+or less important work that can still be on time? The two questions can
+have different answers.
+
+What the literature does:
+
+- **One score that mixes the two is not supported.** Haritsa, Livny and
+  Carey cite their earlier study: among fixed mixes of value and
+  deadline, one of the two extremes "almost always provided the best
+  performance". Deadline order wins at normal load, even when measured by
+  value, because it misses almost nothing. Value order wins under
+  overload.
+- **A switch by load beats both.** Their Hierarchical Earliest Deadline
+  puts work in buckets by value, with strict order between buckets.
+  Inside a bucket it runs deadline order over a bounded set, and the
+  most valuable work fills that set first.
+- **The deadline decides order and the value decides shedding.** This is
+  the common result of real-time scheduling under overload (Locke;
+  Buttazzo, Spuri, Sensini). Google's SRE book says the same for
+  services: criticality is separate from the latency requirement. No
+  system that we found sheds by earliest deadline.
+- **Services disagree on strict order against shares.** Some give the
+  important class strict priority. Netflix gives each class a guaranteed
+  share.
+
+Hierarchical Earliest Deadline conflicts with the sketch in one place. It
+puts importance above due time at all times, not only under overload.
+
+### Problem 4: floors
+
+The sketch has two gaps and one conflict.
+
+- **Share of what.** A floor can be a share of all the room, a share of
+  the room outside headroom, or a count.
+- **Who uses it.** The sketch says "work at or above an importance
+  level". A floor protects a level from the levels above it, so this
+  looks wrong.
+- **Two orders in one pool.** A floor orders by importance. The rest of
+  the pool orders by due time. A floor also conflicts with shedding the
+  least important work first: shedding can empty the level that the
+  floor protects.
+
+What the literature does:
+
+- **A floor is a rate with time tags** (mClock, HFSC), not a count of
+  slots.
+- **A class gets no credit for the time it was idle** (mClock, Constant
+  Bandwidth Server, Kubernetes API Priority and Fairness).
+- **Lending is bounded** (API Priority and Fairness, YARN).
+- **Shedding stays above the floors.** API Priority and Fairness and
+  YARN take work away only from a class that is above its guaranteed
+  share. So a floor limits shedding. Shedding does not remove a floor.
+
+### Problem 5: how to detect overload, and when to check
+
+These are open points 4 and 12. The sketch has no test for "overloaded",
+and it checks an item once, on arrival.
+
+What the literature does:
+
+- **CoDel** measures the time that each item spent in the queue. It acts
+  when the smallest such time in a window stays above a target for the
+  whole window. A burst that drains gives a minimum of zero, so it is
+  ignored. The measure does not depend on the order of the queue, so
+  each queue can run its own copy. The numbers (5 ms in 100 ms) come
+  from TCP round-trip times and do not transfer. CoDel acts when work
+  leaves the queue, not when it arrives.
+- **CoDel's RFC rejects a controller on arrival rate minus departure
+  rate.** That signal is zero for senders that slow down when the queue
+  slows down.
+- **DAGOR** uses the average queuing time: above 20 ms in a window of
+  1 second or 2,000 requests.
+- **Amazon** watches the age of the work when it leaves the queue.
+- **Adaptive Earliest Deadline** uses no fixed number. It grows the
+  on-time set by 5% each cycle until about 5% of that set misses. The
+  cost: it finds the limit by missing deadlines.
+- **Periodic work:** watch the trend of the overdue count for each
+  importance level. A falling count means catch-up, not overload.
+
+None of these separates overload from catch-up after an outage, except
+the last. CoDel sheds for as long as the backlog lasts.
+
+### A direction, not decided
+
+1. On-time work runs first, in due-time order.
+2. Late work that is kept gets a guaranteed share, plus spare room.
+3. That share replaces the importance floor. Importance orders the late
+   work inside it.
+4. Each priority states what lateness means: an expiry, or keep.
+5. Shedding acts on the backlog trend for each importance level. A floor
+   limits what shedding can take.
+
+Known weaknesses: a cliff at the due time; on-time work of low
+importance runs before late work of high importance; a third field on
+the priority.
+
+Decisions that this direction leaves open:
+
+- The order inside the late share. One option: importance, then lateness
+  divided by tolerance.
+- One late share, or one for each importance level.
+- Where "late" starts: at the due time, or when the work can no longer
+  finish in time.
+- Whether work that will probably fail again leaves the head. This can
+  belong to the retry design.
+- Whether feedback sets the size of the on-time set, as in Adaptive
+  Earliest Deadline.
+- Fairness between tenants. Amazon also moves the excess work of one
+  customer to a separate queue. The sketch has no such rule.
+
+### How far each source was checked
+
+| Source | Checked |
+| --- | --- |
+| Amazon, "Avoiding insurmountable queue backlogs" | Read in full |
+| Haritsa, Livny, Carey, "Earliest Deadline Scheduling for Real-Time Database Systems" (1991) | Read in full |
+| CoDel, RFC 8289 | Sections 3 and 4 read |
+| mClock, D3, PDQ, API Priority and Fairness, YARN, `mq-deadline` | Read, by a helper agent |
+| Kubernetes CronJob, Temporal, Airflow, Quartz documents; Kadota and others | Read, by a helper agent |
+| Facebook, "Fail at Scale" | A summary with quotes only |
+| Netflix shares; Uber Cinnamon | Not read. From memory or search snippets |
+| Locke; Buttazzo, Spuri, Sensini; skip-over; (m,k)-firm; HFSC; Constant Bandwidth Server | Not read. Leads only |
+
 ## Open points
 
 1. **Sharing.** Two units can want the same work, with different due
