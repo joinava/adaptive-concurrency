@@ -1252,6 +1252,26 @@ Open questions, which come before the choice of what the level drives:
      at the due time, is spread over the time from the reference time
      to the due time.
 
+9. **A rule by cost rate alone ignores what a start costs.** Value and
+   loss are one model: the loss at a time is the first value minus the
+   value at that time, and the cost rate is the slope. The largest total
+   value and the smallest total loss are the same goal. But the cost
+   rules of the literature assume that every job is served in the end,
+   so only the order matters. Falling work can expire, and expired work
+   uses no room. The order then changes how much room is used.
+
+   An example. Job A is worth 1000 now and 800 at the next free start.
+   Job B is worth 200 now and 0 at the next free start. Both lose 200,
+   so a rule by cost rate is indifferent. Both orders also give 1000
+   from the two jobs. But "A first" uses one start, because B expires,
+   and "B first" uses two. Room is scarce, so the spare start has value,
+   and "A first" is better.
+
+   So the ideal model needs two tests, as in the frame above. Keep work
+   only if its value at its expected start is worth the room. Order the
+   kept work by cost rate. This is the result "the deadline decides the
+   order and the value decides shedding", from another direction.
+
 #### What the literature says about these questions
 
 A second review looked at scheduling with time-value functions. The
