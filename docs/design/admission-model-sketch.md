@@ -1223,6 +1223,23 @@ Open questions, which come before the choice of what the level drives:
    must not run only because room is idle. The due time can act as the
    earliest useful start.
 
+8. **The loss before the due time.** "Constant until the due time" says
+   that on-time work loses nothing by waiting. A rule that follows it
+   starts on-time work only when it is almost late. That is wrong where
+   a person waits: the tolerance is a limit, not a target. A candidate
+   fix: the loss of falling work starts at zero at the reference time
+   and rises linearly to the due time, then more steeply.
+   - The cost of waiting before the due time is then the loss at the due
+     time divided by the tolerance. A request with a short tolerance
+     has a high cost and goes early. A batch job with a long tolerance
+     has a low cost and can wait, with no second rule.
+   - The loss is then convex up to the expiry, which is what the
+     generalized cμ rule assumes.
+   - It needs the loss at the due time. One option with no new
+     parameter: the first step of the level, which the rule above takes
+     at the due time, is spread over the time from the reference time
+     to the due time.
+
 #### What the literature says about these questions
 
 A second review looked at scheduling with time-value functions. The
