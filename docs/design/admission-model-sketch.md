@@ -1272,6 +1272,21 @@ Open questions, which come before the choice of what the level drives:
    kept work by cost rate. This is the result "the deadline decides the
    order and the value decides shedding", from another direction.
 
+10. **What rises for a refresh is the cost rate, not the value.** The
+    value at a start time is the first value minus the loss. A loss
+    with no bound means a value that falls with no bound, so a later
+    start is always worse. The level of rising work in the rule above
+    is therefore a cost rate: the slope of the loss. The level of
+    falling work is an amount of value. To compare the two, a rate
+    needs a time. One candidate: rising work at level `L` loses the
+    value of one unit of level `L` for each tolerance that it waits.
+11. **One lookahead can miss a cliff.** The lookahead is an average over
+    the possible waits, so it sees an expiry only in proportion to its
+    chance. When a start for one job can leave a more valuable job
+    with no start before its expiry, the average is too hopeful. The
+    exact answer needs a plan over several jobs, which is the hard
+    problem. A margin for risk is the practical form.
+
 #### What the literature says about these questions
 
 A second review looked at scheduling with time-value functions. The
