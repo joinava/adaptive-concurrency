@@ -974,6 +974,104 @@ Two cautions about the probability:
 Both values can be learned from history, which needs an identity for the
 item of data across refreshes. The sketch has no such identity.
 
+### A frame: value as a function of start time
+
+The fields of a priority are proxies for one function: the value that a
+unit of work gives, as a function of the time it starts. The goal of the
+scheduler is the largest total value of work that it serves. Jensen,
+Locke and Tokuda proposed this model in 1985 as the time-value function.
+We have not read that source.
+
+| Field | Part of the function |
+| --- | --- |
+| Importance | The height |
+| Due time | The point where the value starts to fall |
+| Tolerance | The time scale of the fall |
+| Expiry | The point where the value reaches zero |
+
+The proxies stay as the interface, because callers cannot state or agree
+on functions. The function is the model that the proxies must agree
+with. It separates two questions:
+
+- **Keep** asks whether any value remains.
+- **Run first** asks how much value is lost by waiting, for each unit of
+  room. That is the slope, not the height.
+
+Limits of the frame:
+
+- A flat function gives no urgency. A write that must happen needs a
+  cost of delay, or it waits behind all work that has a slope.
+- A refresh has no function of its own. Its value depends on the state
+  of its item of data.
+- Headroom and floors are outside the sum. Headroom is a hedge against
+  work that has not arrived. A floor is a guarantee.
+- The exact problem has no practical online solution, so the scheduler
+  uses rules that approximate it.
+
+The frame leads to three changes to the model. None is designed yet.
+
+#### Expiry becomes part of the priority
+
+Importance stays a set of levels, not a number. Levels alone cannot say
+that important work, when old enough, matters less than newer work of a
+lower level. An expiry says it: after the expiry the work is worth
+nothing, and before it the level holds. Callers can roughly agree on an
+expiry: "after how much delay is this work worth nothing?"
+
+- **The expiry belongs to the unit of work,** and it counts from the
+  reference time. A retry keeps it. This differs from a timeout, which
+  is how long one attempt waits.
+- **Work then has three states:** on time, late, and expired. The
+  on-time and late split of "A direction, not decided" is the same
+  split.
+- **A write that must happen has no expiry.**
+- **An instance of a refresh expires when the next one replaces it.** The
+  need does not expire: the next instance carries the older reference
+  time.
+
+#### Shedding becomes early notice of expiry
+
+The future work is unknown. So a scheduler that maximizes value never
+drops work that still has value. It drops work only at its expiry, or
+when the queue cannot hold it. Shedding then has one remaining purpose:
+to refuse now the work that will not start before it expires, so that
+the submitter can act sooner.
+
+- **This gives a test with no fixed number:** the expected wait of the
+  work against its expiry. It is a candidate for open point 4.
+- **The window follows the work.** Work that expires in 2 seconds is
+  refused within seconds. Work that expires in 48 hours can wait for the
+  night. Traffic is high by day and low at night, so a backlog that
+  builds by day and drains overnight is normal, not overload.
+- **Overload is then a backlog that does not drain over a full daily
+  cycle.**
+- **The queue must last that long.** Work that waits for hours cannot
+  live in the memory of a server process. So long-tolerance work needs a
+  durable queue, for example in Redis, while latency-sensitive work
+  stays in the process. Both draw on the same pools. See open point 13.
+
+#### A unit of work has a size
+
+A unit has a value, but the scheduler does not know how much room the
+unit will use. Two units of equal value can differ by a factor of 100 in
+calls. The value for each unit of room is what matters, both for which
+unit to shed and for which to run first.
+
+- **Definition:** a unit of work is work whose partial completion is
+  worth nothing. Work whose parts have separate value is several units.
+- **Check against today's use.** A sync run over many clients has value
+  for each client. We shed whole runs because a failed activity retries
+  all of its calls, not because a partial run is worth nothing. By this
+  definition such a run is many units, and the retry problem needs its
+  own answer.
+- **Where the size comes from** is open. Options: a hint from the caller,
+  possibly a coarse one; a count that the job knows at its start; or
+  history, for each kind of unit. History needs a label for the kind.
+- **The remaining size matters, not the total.** Room that a unit has
+  used is spent.
+- **Smallest-first can starve large units.** The salt that changes over
+  time was the guard against that for the shed key.
+
 ### How far each source was checked
 
 | Source | Checked |
@@ -1048,3 +1146,12 @@ item of data across refreshes. The sketch has no such identity.
     sweep the waiting items when the threshold rises. This depends on
     open point 4, because the signal decides how often the threshold
     moves.
+13. **A durable queue for work that waits long.** See "Shedding becomes
+    early notice of expiry". To decide: where the waiting work lives;
+    how the in-process queue and the durable queue share pools and one
+    order; and whether the durable record is the work itself or only a
+    ticket, with the work's state kept by its owner, for example a
+    Temporal workflow that sleeps. A submitter that waits also holds
+    resources, such as an activity slot. For refresh work the durable
+    state can be one record for each item of data, with its last
+    success, because missed runs merge.
