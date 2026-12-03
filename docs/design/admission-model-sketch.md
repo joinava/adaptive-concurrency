@@ -972,7 +972,30 @@ Two cautions about the probability:
   how often it is read.
 
 Both values can be learned from history, which needs an identity for the
-item of data across refreshes. The sketch has no such identity.
+item of data across refreshes. The sketch has no such identity. The key
+of a Sharer can be that identity: a Sharer keyed by the item of data
+merges the pending refreshes of the item and can hold its last success.
+
+An expiry models value that falls. The value of a refresh rises while it
+waits, so an expiry does not cover it. Under sustained overload, a
+refresh of a low level that has waited long enough should run before
+work of a higher level. Levels alone cannot say when. Options:
+
+- **A number for importance.** It solves this directly, if callers can
+  set it. We doubt that they can.
+- **A number that is derived, not stated:** the staleness in units of
+  the tolerance. It compares across items with no agreement between
+  callers. A refresh could rise one level for each so many tolerances
+  of staleness, up to a cap, and never into headroom. This is promotion
+  with a bound, as in `mq-deadline`.
+- **A guaranteed share for each level.** It gives low levels a rate and
+  needs no crossing between levels.
+
+The options behave differently when the average load is above the
+capacity. With strict levels, the lowest level gets nothing. With order
+by weighted staleness, all refreshes slow down together, in proportion,
+so every period becomes longer. The second is the outcome that an
+operator would choose by hand.
 
 ### A frame: value as a function of start time
 
@@ -1045,6 +1068,36 @@ the submitter can act sooner.
   builds by day and drains overnight is normal, not overload.
 - **Overload is then a backlog that does not drain over a full daily
   cycle.**
+
+The expected wait is an estimate, and it can be wrong in both
+directions. Later work with an earlier due time goes ahead. Work ahead
+can be cancelled or can expire. The rate at which the pool starts work
+changes, and it changes most over the long waits. So the test needs a
+rule for how careful to be, and the rule trades three things:
+
+- the size of the queue;
+- the value of the work that runs in the end;
+- how soon a submitter learns of a refusal.
+
+The value of early notice is not understood yet. It depends on what the
+submitter can do with a refusal, so it depends on the retry design (open
+point 2). Two observations that can help:
+
+- Early notice matters most for work with a short expiry, where the
+  estimate is also best. For work with a long expiry the submitter can
+  often do nothing sooner, so the pool can let that work wait and expire.
+- The wait that similar work had a moment ago is a measured estimate. It
+  needs no model of the queue.
+
+Two loops can work together:
+
+- **A fast test for each item:** the expected wait against the expiry.
+- **A slow test for the pool, in the form of CoDel:** if the smallest
+  wait in the last 24 to 48 hours stayed above a target, the queue did
+  not drain, so shed a little more. When the smallest wait falls below
+  the target, shed less. Alone, this test reacts slowly and does not say
+  how much to shed. The change in the backlog from one day to the next
+  gives an amount: it is the load that the pool cannot serve.
 - **The queue must last that long.** Work that waits for hours cannot
   live in the memory of a server process. So long-tolerance work needs a
   durable queue, for example in Redis, while latency-sensitive work
@@ -1073,8 +1126,12 @@ unit to shed and for which to run first.
   is worth over a class, for example small, medium and large by powers
   of ten. If it is worth much, measure it from history. If not, a coarse
   hint is the realistic option, and callers need guidance on how to set
-  it. A log of the room that each unit uses today would show how far
-  sizes spread, before we decide.
+  it.
+- **A first step, before any decision:** log the room that each unit
+  uses today. If sizes spread over several powers of ten, a class by
+  power of ten ("about 1, 10, 100 or 1,000 calls") probably gives most
+  of the benefit, and a caller can follow that guidance. If sizes are
+  close together, the hint is not worth having.
 - **Smallest-first can starve large units.** The salt that changes over
   time was the guard against that for the shed key.
 
@@ -1174,4 +1231,5 @@ unit to shed and for which to run first.
     Temporal workflow that sleeps. A submitter that waits also holds
     resources, such as an activity slot. For refresh work the durable
     state can be one record for each item of data, with its last
-    success, because missed runs merge.
+    success, because missed runs merge. A durable form of the Sharer
+    could hold that record.
