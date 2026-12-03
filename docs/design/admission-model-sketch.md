@@ -1096,8 +1096,24 @@ Two loops can work together:
   wait in the last 24 to 48 hours stayed above a target, the queue did
   not drain, so shed a little more. When the smallest wait falls below
   the target, shed less. Alone, this test reacts slowly and does not say
-  how much to shed. The change in the backlog from one day to the next
-  gives an amount: it is the load that the pool cannot serve.
+  how much to shed.
+
+The size of the backlog gives no amount for refresh work. When pending
+refreshes of one item merge, at most one refresh waits for each item. The
+backlog then stops at the number of items, however large the overload.
+The CoDel RFC describes this case: a sender that slows down with the
+queue has an arrival rate equal to the departure rate, so a rate signal
+reads zero. The load that the pool cannot serve shows in two other
+places:
+
+- **Staleness.** The time between the successes of an item, divided by
+  its tolerance. A value that stays above 1 through the quiet hours means
+  that the pool cannot keep the periods that the callers asked for.
+- **The count of merged runs.** Each run that merged into a pending one
+  is a run that the pool did not serve.
+
+For work that does not merge, such as distinct writes, the change in the
+backlog from one day to the next does give the amount.
 - **The queue must last that long.** Work that waits for hours cannot
   live in the memory of a server process. So long-tolerance work needs a
   durable queue, for example in Redis, while latency-sensitive work
