@@ -1223,6 +1223,58 @@ Open questions, which come before the choice of what the level drives:
    must not run only because room is idle. The due time can act as the
    earliest useful start.
 
+#### What the literature says about these questions
+
+A second review looked at scheduling with time-value functions. The
+sources were read in a first pass and not checked a second time, except
+where a line says "from memory".
+
+- **A time-value function is a reward at completion, and by convention
+  it does not rise after its critical time.** Most algorithms accept only
+  step or non-increasing shapes (Ravindran, Jensen and others). A
+  function also has a termination time, at which the scheduler aborts
+  the work. One algorithm, GUS, accepts any shape. It ranks by utility
+  divided by remaining time, so it would run rising work late.
+- **Rising urgency is modelled as a cost of delay.** The system pays a
+  cost while the work waits, and the goal is the smallest total cost. A
+  late start can never reduce it. This agrees with open question 3.
+- **The standard rule is the generalized cμ rule:** serve the work with
+  the highest product of its present cost rate and its service rate. It
+  is optimal only near full load. With constant cost rates it is the cμ
+  rule, which is also "cost of delay divided by duration".
+- **The present cost rate alone fails for deadlines.** Under the
+  generalized cμ rule "the system grants priority to deadline-based jobs
+  only after they have missed their deadlines", which "can be highly
+  suboptimal under normal traffic" (Li, Gurushankar, Harchol-Balter,
+  Scheller-Wolf, 2025). The correction looks ahead: use the cost rate at
+  the present age plus an expected wait. The wait grows with the load.
+- **Deadline work and freshness work in one queue have two known
+  treatments.**
+  - One index for all work: the deadline is a steep cost, with the
+    lookahead above.
+  - A guaranteed rate for the deadline work, with a counter of the
+    service that it is owed. Freshness work takes the remaining room.
+    This form needs no common scale of value between the two kinds.
+- **Levels against numbers.** In the simulations of the 2025 paper,
+  strict classes match the best policy when the cost curves of the
+  classes do not cross during a normal wait. They fail when the curves
+  cross. Classes with a linear rise over time ("accumulated priority")
+  "never improved upon our policy ... and was often significantly
+  worse". No theorem states when classes are enough. Slurm and DAGOR
+  both use strict tiers first and a finer order inside a tier. Slurm's
+  inner order has an age term that rises linearly to a cap.
+- **Size.** Every rule divides by size. Coarse sizes are enough: one bit
+  of advice, large or small, gives "a large fraction of the benefit" of
+  exact sizes (Mitzenmacher). The risk is work that is much larger than
+  its class says.
+- **One pending refresh for each item, the latest only,** is optimal for
+  age within one family of policies (Jiang and others).
+- From memory: value divided by size is valid only when values are
+  numbers on a ratio scale. Ordinal classes do not support it.
+
+Not read: van Mieghem 1995, Locke's thesis, Jensen, Locke and Tokuda
+1985, Hou, Borkar and Kumar 2009, and D-over.
+
 ### How far each source was checked
 
 | Source | Checked |
