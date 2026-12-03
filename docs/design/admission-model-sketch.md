@@ -926,6 +926,54 @@ Decisions that this direction leaves open:
 - Fairness between tenants. Amazon also moves the excess work of one
   customer to a separate queue. The sketch has no such rule.
 
+### A goal: rank refreshes by weighted staleness
+
+A cache refresh or a data sync is the periodic work that uses most of a
+vendor limit. The work on age of information gives a model for it. One
+goal for the scheduler is to be able to rank work in this way.
+
+The model (Kadota and others). Each item of data has three values:
+
+- A weight: how much its freshness matters.
+- An age: the time since the last successful refresh.
+- A probability that a refresh attempt succeeds.
+
+The rule that performs near the optimum: refresh the item with the
+highest `probability × weight × age × (age + 2)`. Most-stale-first is
+optimal only when all items have equal weight and equal probability.
+
+What the sketch has, and what it lacks:
+
+- **The age is present.** A refresh that uses the last success as its
+  reference time has a due time of last success plus tolerance. Order by
+  due time is then order by age minus tolerance.
+- **The shape differs.** The rule uses the square of the age, so a large
+  enough age beats any weight. Order by due time is linear in the age and
+  has no weight.
+- **A weight needs a number.** Importance levels can order classes of
+  work. They cannot say that one item's freshness matters three times as
+  much as another's. One option: levels decide shedding, and a weight
+  inside a level adjusts the order.
+- **The rule ranks refreshes only.** The scheduler must also rank them
+  against work with a real deadline, such as a user request. Neither
+  this model nor order by due time alone does that.
+
+Two cautions about the probability:
+
+- In the paper it is the chance that the attempt succeeds, not the
+  chance that the data changed. For us the first is the chance that the
+  vendor call fails again.
+- The chance that the data changed is a different model, from the work on
+  web crawlers (Cho and Garcia-Molina; Azar and others). Its results
+  differ and depend on the measure. If the measure is "the copy is
+  current or not", the best policy gives no refreshes to items that
+  change faster than we can follow. If the measure is how long the copy
+  has been wrong, no item gets zero. That work also weights an item by
+  how often it is read.
+
+Both values can be learned from history, which needs an identity for the
+item of data across refreshes. The sketch has no such identity.
+
 ### How far each source was checked
 
 | Source | Checked |
