@@ -1168,6 +1168,61 @@ unit to shed and for which to run first.
 - **Smallest-first can starve large units.** The salt that changes over
   time was the guard against that for the shed key.
 
+### A proposal for the fields of a unit
+
+This is a proposal under discussion. It approximates the function of "A
+frame: value as a function of start time" with values that a caller can
+set. We expect to reduce what it can express, to keep the scheduler
+simple.
+
+Each unit of work has:
+
+- **A reference time and a tolerance.** They give the due time. The
+  tolerance stays available for headroom and possibly for batches.
+- **An importance level.** A level is a class, not a number. A central
+  map from operation to level keeps the levels in order, as in DAGOR.
+  The number of levels is open: perhaps 8, perhaps 10 to 20.
+- **An end point: a level at a time.** Two presets cover the common
+  cases. "Expires at" means that the unit reaches the lowest level at
+  that time. "Critical at" means that it reaches the highest level.
+
+The rule: the level is constant until the due time. After the due time
+it moves one level at a time, at an even rate, and it reaches the end
+level at the end time. The first step is at the due time.
+
+One way to model a refresh with these fields: queue the next refresh when
+the last one succeeds. It starts at the lowest level and rises. The
+period is then the time from the reference time to the end point.
+
+Open questions, which come before the choice of what the level drives:
+
+1. **Rising value and a goal of "the most value".** A scheduler that
+   gets credit for the value at the start time gains by running rising
+   work as late as possible. That is not what we want.
+2. **The level is constant after the end point.** For rising work, the
+   rule must still give a reason to run it then.
+3. **Two readings of the level.** For falling work, the level reads as
+   the value that remains. For rising work, it reads as the cost of each
+   further moment of waiting. One candidate that covers both: each unit
+   has a loss that never decreases as the unit waits. The loss of
+   falling work has a bound, which is its value, and the unit is dropped
+   when the loss reaches the bound. The loss of rising work has no
+   bound, so the unit is never dropped, even at the lowest level. The
+   scheduler's goal is then the smallest total loss.
+4. **The lowest level has two meanings.** For falling work it means
+   "nothing more to lose: drop". For rising work at its start it means
+   "no loss yet", and the unit must stay.
+5. **Which work goes first inside one level.** One candidate: the work
+   that loses the most by waiting, for each unit of room. That needs the
+   weight of the call. It would put a user request that is about to lose
+   a level before a refresh that stays at the same level.
+6. **Levels are ordinal, and a comparison of losses needs amounts.** The
+   rules that the theory gives use numbers. With levels we can only
+   approximate them.
+7. **An early start for rising work.** A refresh at the lowest level
+   must not run only because room is idle. The due time can act as the
+   earliest useful start.
+
 ### How far each source was checked
 
 | Source | Checked |
