@@ -29,9 +29,9 @@ together: one background run, or one user request. The code that starts
 the unit sets its properties once. Each item of the unit gets them from
 the unit. No inner code chooses them.
 
-DAGOR works this way: the entry service sets the priority of a request,
-and every downstream request copies it. The SRE book propagates deadlines
-and criticality the same way.
+DAGOR works this way: the entry service sets the business priority of a
+request, and every downstream request copies it. The SRE book propagates
+deadlines and criticality the same way.
 
 Every item belongs to exactly one unit of work. An item that is not part
 of a run or a request gets a unit of its own.
@@ -84,7 +84,7 @@ of a run or a request gets a unit of its own.
   is the submit time.
 - **A retry belongs to the same unit.** It keeps the key, the reference
   time and the priority, with no rule of its own.
-- **Shared work serves several units.** See the open point on sharing.
+- **Shared work serves several units.** See open point 1.
 - **Periodic work needs the last success time.** With the submit time,
   each firing of a schedule starts a new clock. A refresh that has failed
   for three hours then ranks the same as one that succeeded 15 minutes
@@ -184,9 +184,9 @@ This sketch does not use "line".
 - **Importance has few levels.** The SRE book uses four. DAGOR uses a few
   tens. Each level must mean the same thing in every process.
 - **The importance comes from a table.** DAGOR keeps a small table from
-  the type of action to a priority, and gives the lowest priority to an
-  action that is not in it. The monorepo's `PRIORITY_BY_WORKLOAD` has the
-  same form.
+  the type of action to a business priority, and gives the lowest
+  business priority to an action that is not in it. The monorepo's
+  `PRIORITY_BY_WORKLOAD` has the same form.
 - **The unit of work is not the identity.** Identity says that two
   submissions are the same work. The unit of work says that different
   calls belong together. The thousand calls of one run have a thousand
@@ -233,6 +233,8 @@ A pool reserves room in two ways.
 | --- | --- | --- |
 | Headroom | Keeps a unit of room free, so that short-tolerance work does not wait for a long call to end. | Calls with a tolerance up to the pool's threshold. |
 | Floor | Guarantees that urgent traffic cannot take all the room from work that must happen. | Work at or above an importance level. |
+
+Who can use a floor is in question. See "Problem 4: floors".
 
 Today the monorepo gets both from one label. It configures
 `PartitionedStrategy` with three partitions: the 60% share is headroom
@@ -360,7 +362,7 @@ from the least tolerant item in the call.
    runs, and how many items one failure affects when the vendor cannot
    report partial success. With the default weight of 1, it is a limit on
    the number of items. See "Weight". How the budget is set is not
-   decided: see the open points.
+   decided: see open point 9.
 4. **Spare room is filled when the call starts.** The fill comes from the
    same group: from the leader's lane, and from the group's lanes with
    the same or a longer tolerance segment. The waiting set merges those
@@ -383,19 +385,19 @@ from the least tolerant item in the call.
    the permit arrives. With spare room in the pool, calls go out small
    and fast. When the pool is the limit, items collect while they wait,
    and calls fill. So backpressure from the pool causes more batching,
-   with no setting. This rule is not settled as written: see the open
-   point on the batch schedule.
+   with no setting. This rule is not settled as written. Open point 11
+   says that some short wait must stay.
 
 ### Weight
 
 A count of items is not enough, because items differ in weight. One heavy
-long-tolerance item can slow a short-tolerance call. Also, a vendor can accept
-more items in one call than it processes in parallel. So the call's time
-depends on the number of items and on the weight of each.
+long-tolerance item can slow a short-tolerance call. Also, a vendor can
+accept more items in one call than it processes in parallel. So the
+call's time depends on the number of items and on the weight of each.
 
 - **The operation's `weightOf(input)`** gives an item's weight. The
-  default is 1. The operation estimates it from the input, for example the number of
-  records or the days in a date range.
+  default is 1. The operation estimates it from the input, for example
+  the number of records or the days in a date range.
 - **A call has a weight:**
 
   ```
@@ -407,16 +409,17 @@ depends on the number of items and on the weight of each.
   one item weighs exactly that item's weight.
 - **The call weight must stay within the call's budget.** The rule is
   the same for every item in the call. A rider has no separate rule.
-- **An item that alone exceeds the budget goes alone.** A weight of
-  No special weight marks an item that must not share a call: the item has
-  its natural weight, and the budget decides.
+- **An item that alone exceeds the budget goes alone.** No special
+  weight marks an item that must not share a call: the item has its
+  natural weight, and the budget decides.
 - **The budget and the weights use one unit.** Expected time alone, in
   milliseconds, is the most useful unit: the budget can then come from
   the tolerance. A count of records is easier to estimate and works if
   the call time is in proportion to it.
 
 Two settings belong to the group's operation, because they are facts
-about the vendor operation. See "The group and the unit of work are objects on the item".
+about the vendor operation. See "The group and the unit of work are
+objects on the item".
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -598,7 +601,7 @@ dispatcher.submit(writeAudit.with(), record, { unitOfWork: auditUnit });
 - **What else moves to the operation is not decided.** `weightOf` is
   there, because it reads one operation's input. The identity for
   sharing is likely the same. The batch schedule may be for each
-  operation too: see the open points.
+  operation too: see open point 11.
 - **The item holds its group.** The group stays reachable after the item
   starts, for `invoke`, for the published values, and for a sharing
   layer. The field costs 8 bytes for each item. Measured on Node 22: an
@@ -614,8 +617,8 @@ dispatcher.submit(writeAudit.with(), record, { unitOfWork: auditUnit });
   none.** The usual form reads the unit of the current request or run
   from `AsyncLocalStorage`. Then inner code does not choose a priority.
 - **A lone item gets a new unit,** with a random key and the submit time
-  as its reference time. `makeUnitOfWork` gets the group and the input, so it can
-  choose the priority from it.
+  as its reference time. `makeUnitOfWork` gets the group and the input,
+  so it can choose the priority from it.
 - **Each argument of the `UnitOfWork` constructor is required.**
 - **The key is a value, not the object.** The shed decision must be the
   same in every process that makes calls for the unit, and after a retry
@@ -697,7 +700,18 @@ type Admitter<Context> = {
 A call takes the due time of its most urgent item. The dispatcher can
 open one handle for each lane. The lane's importance level then belongs
 to the handle. The sketch does not yet show that, and the form of this
-seam is not decided: see the open points.
+seam is not decided.
+
+The code above also does not show these points from other sections:
+
+- **What `Context` is.** The dispatcher passes the group for a lane,
+  with the lane's tolerance segment and importance level. See "Lanes".
+- **The headroom thresholds.** The dispatcher gets them from the
+  admitter when it is constructed. See "Lanes".
+- **The shed threshold.** The dispatcher asks the admitter for the
+  threshold of each pool that an item draws on. See "Shedding and
+  batches".
+- **The alternative to `setWanted`.** See open point 10.
 
 ## Reservations across pools
 
@@ -729,6 +743,9 @@ of it: which waiting requests may fetch a token from a shared bucket.
 | Headroom | Trunk reservation (guard channels) |
 | Due time for order, a separate value for what to drop | Real-time scheduling under overload |
 | Shares with borrowing, by one label | Kubernetes API Priority and Fairness; `PartitionedStrategy` |
+
+This table is older than the exploration below. "Problem 4: floors"
+records more of what these sources do with floors and shares.
 
 The SRE book has one axis: its lowest level is work that can wait. That is
 sufficient when shed work can retry later against capacity that recovers.
@@ -837,8 +854,8 @@ What the literature does:
   Buttazzo, Spuri, Sensini). Google's SRE book says the same for
   services: criticality is separate from the latency requirement. No
   system that we found sheds by earliest deadline.
-- **Services disagree on strict order against shares.** Some give the
-  important class strict priority. Netflix gives each class a guaranteed
+- **Services disagree on strict order against shares.** Some always
+  run the important class first. Netflix gives each class a guaranteed
   share.
 
 Hierarchical Earliest Deadline conflicts with the sketch in one place. It
@@ -1066,6 +1083,10 @@ the submitter can act sooner.
   refused within seconds. Work that expires in 48 hours can wait for the
   night. Traffic is high by day and low at night, so a backlog that
   builds by day and drains overnight is normal, not overload.
+- **The queue must last that long.** Work that waits for hours cannot
+  live in the memory of a server process. So long-tolerance work needs a
+  durable queue, for example in Redis, while latency-sensitive work
+  stays in the process. Both draw on the same pools. See open point 13.
 - **Overload is then a backlog that does not drain over a full daily
   cycle.**
 
@@ -1114,10 +1135,6 @@ places:
 
 For work that does not merge, such as distinct writes, the change in the
 backlog from one day to the next does give the amount.
-- **The queue must last that long.** Work that waits for hours cannot
-  live in the memory of a server process. So long-tolerance work needs a
-  durable queue, for example in Redis, while latency-sensitive work
-  stays in the process. Both draw on the same pools. See open point 13.
 
 #### A unit of work has a size
 
@@ -1158,8 +1175,8 @@ unit to shed and for which to run first.
 | Amazon, "Avoiding insurmountable queue backlogs" | Read in full |
 | Haritsa, Livny, Carey, "Earliest Deadline Scheduling for Real-Time Database Systems" (1991) | Read in full |
 | CoDel, RFC 8289 | Sections 3 and 4 read |
-| mClock, D3, PDQ, API Priority and Fairness, YARN, `mq-deadline` | Read, by a helper agent |
-| Kubernetes CronJob, Temporal, Airflow, Quartz documents; Kadota and others | Read, by a helper agent |
+| mClock, D3, PDQ, API Priority and Fairness, YARN, `mq-deadline` | Read in a first pass. Not checked a second time |
+| Kubernetes CronJob, Temporal, Airflow, Quartz documents; Kadota and others | Read in a first pass. Not checked a second time |
 | Facebook, "Fail at Scale" | A summary with quotes only |
 | Netflix shares; Uber Cinnamon | Not read. From memory or search snippets |
 | Locke; Buttazzo, Spuri, Sensini; skip-over; (m,k)-firm; HFSC; Constant Bandwidth Server | Not read. Leads only |
@@ -1191,7 +1208,8 @@ unit to shed and for which to run first.
    - After an outage, retries arrive together with the backlog.
 3. **Numbers that compare across processes.** Due times compare if every
    submitter derives them the same way. Importance levels need one shared
-   list.
+   list. This point is older than "The clock", which says that no pool
+   compares the due times of two processes.
 4. **How to detect overload.** The sketch defines overload and borrows
    DAGOR's adjustment, but it has no test for "overloaded". DAGOR's test
    is an average queuing time above 20 ms in a window. Candidates for
@@ -1206,6 +1224,10 @@ unit to shed and for which to run first.
    shared pool report to it or each keeps its own threshold; which
    importance levels count; the response after an outage, when all
    periodic work is overdue at once; and the length of the window.
+
+   "Problem 5: how to detect overload, and when to check" records the
+   tests that other systems use. "Shedding becomes early notice of
+   expiry" proposes a test against the expiry, not the tolerance.
 5. **Rides for shed items.** Whether an item below the threshold can
    fill spare room in a call, by the rider rule.
 6. **Fallback** when a shared pool cannot be reached: open, or a bounded
@@ -1213,7 +1235,7 @@ unit to shed and for which to run first.
 7. **Migration** from partition names to tolerance and importance.
 8. **Failure across units of work.** One failed call fails items from
    several runs. The usual remedy is to split the batch and retry the
-   halves. This belongs to the retry design.
+   halves. This belongs to the retry design: see open point 2.
 9. **How a call's budget is set.** Two options. A fixed budget for each
    tolerance segment. Or a continuous budget: a fraction of the shortest
    tolerance in the call, which needs weights in time.
@@ -1238,7 +1260,8 @@ unit to shed and for which to run first.
     Check on arrival only. Check again when the item's call starts. Or
     sweep the waiting items when the threshold rises. This depends on
     open point 4, because the signal decides how often the threshold
-    moves.
+    moves. "Problem 5: how to detect overload, and when to check" and
+    "Shedding becomes early notice of expiry" have newer text on this.
 13. **A durable queue for work that waits long.** See "Shedding becomes
     early notice of expiry". To decide: where the waiting work lives;
     how the in-process queue and the durable queue share pools and one
