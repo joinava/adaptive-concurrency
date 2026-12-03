@@ -1172,8 +1172,20 @@ unit to shed and for which to run first.
 
 This is a proposal under discussion. It approximates the function of "A
 frame: value as a function of start time" with values that a caller can
-set. We expect to reduce what it can express, to keep the scheduler
-simple.
+set.
+
+This is an ideal model, and we do not plan to implement it as stated.
+The plan has three parts:
+
+1. Refine the ideal model here until it says what the scheduler should
+   do in each case.
+2. Design a simpler scheduler that we can implement, and document it in
+   this sketch too.
+3. Measure the simpler scheduler against the ideal model, for example in
+   a simulation.
+
+So the ideal model can use amounts that a caller could never set, such
+as a number for each level. Its purpose is to be the reference.
 
 Each unit of work has:
 
@@ -1265,6 +1277,10 @@ where a line says "from memory".
   suboptimal under normal traffic" (Li, Gurushankar, Harchol-Balter,
   Scheller-Wolf, 2025). The correction looks ahead: use the cost rate at
   the present age plus an expected wait. The wait grows with the load.
+  The index for work of class `i` at age `t` is `μ × E[c(t + X)]`. `c` is
+  the cost rate of the class, `μ` is its service rate and `λ` is its
+  arrival rate. `X` is random with a mean of `1 / (μ − λ)`. An earlier
+  index (Aalto) uses a mean of `1 / μ`, which ignores the load.
 - **Deadline work and freshness work in one queue have two known
   treatments.**
   - One index for all work: the deadline is a steep cost, with the
