@@ -1068,7 +1068,13 @@ unit to shed and for which to run first.
   possibly a coarse one; a count that the job knows at its start; or
   history, for each kind of unit. History needs a label for the kind.
 - **The remaining size matters, not the total.** Room that a unit has
-  used is spent.
+  used is spent. A large unit that is 90% done is cheap to finish.
+- **A number or a coarse class** is open. First find how much a number
+  is worth over a class, for example small, medium and large by powers
+  of ten. If it is worth much, measure it from history. If not, a coarse
+  hint is the realistic option, and callers need guidance on how to set
+  it. A log of the room that each unit uses today would show how far
+  sizes spread, before we decide.
 - **Smallest-first can starve large units.** The salt that changes over
   time was the guard against that for the shed key.
 
@@ -1096,6 +1102,20 @@ unit to shed and for which to run first.
    The monorepo retries a call up to 12 times, and Temporal retries the
    activity on top. A refusal by the admitter must state its cause, so
    that a wrapper does not retry work that was shed.
+
+   Retries also touch most of the newer ideas, and none of this is
+   thought through:
+   - Whole-unit shedding exists because a failed activity retries all of
+     its calls. That is a retry problem. The unit of work stood in for
+     it. See "A unit of work has a size".
+   - A retry keeps the reference time, the expiry and the shed key of
+     its unit. Whether it also keeps its place in the order is open.
+   - A retry of a large unit repeats work that already succeeded, unless
+     the unit saves its progress. The remaining size of a unit depends
+     on this.
+   - Work that will probably fail again should not hold the head of the
+     queue. See "A goal: rank refreshes by weighted staleness".
+   - After an outage, retries arrive together with the backlog.
 3. **Numbers that compare across processes.** Due times compare if every
    submitter derives them the same way. Importance levels need one shared
    list.
