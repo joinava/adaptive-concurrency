@@ -8,6 +8,7 @@ Each script prints the tables in its `results-*.md` file.
 | --- | --- | --- | --- |
 | `slots_model.py` | Exact solution | Sizes, slot counts, harm levels | `python3 slots_model.py > results-slots.md` |
 | `deadline_model.py` | Exact solution | Due times and expiries | `python3 deadline_model.py > results-deadline.md` |
+| `refresh_d_model.py` | Exact solution | A source that publishes on a schedule | `python3 refresh_d_model.py > results-refresh-d.md` |
 | `sim.ts` | Simulation, with a lower bound | All of these together, 2 to 32 slots | `node --experimental-strip-types sim.ts > results-sim.md` |
 | `sim.ts --rollout` | Simulation, with a planner | The cases with 2 slots | `node --experimental-strip-types sim.ts --rollout > results-planner.md` |
 
@@ -46,9 +47,9 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
   the requests, and it grows with the square of the size when the
   refresh takes the last slot. The cost rate of a waiting request in it
   is the loss rate before the due time.
-- **Every source has `D = 0`:** stale data costs from the start of the
-  age. The form `harm − price` holds for that case only. See the sketch
-  for `D > 0`.
+- **Every source has `D = 0`,** except in `refresh_d_model.py`: stale
+  data costs from the start of the age, and a late refresh makes the
+  next one late too. The net rate holds for that kind only.
 - **The price** comes from the relaxed problem, except where a table
   says "fitted" or "learned".
 
@@ -102,6 +103,15 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
     and a refresh are close in rank.
 12. **A learned price costs 0 to 22 points more than the price from the
     bound.** The learning rule is a first attempt.
+
+13. **A source that publishes on a schedule needs another rule.** A
+    late refresh there does not move the next publication. Two parts
+    work together: rank by the cost rate, as a request, and start only
+    while the harm that the refresh avoids before the next publication
+    is above a price. With a fitted price this is 1% to 3% above the
+    best policy in five of six cases, and 13% in a case with far too
+    much work. The cost rate alone is 5% to 600% above. The net rate of
+    the other kind is 7% to 56% above.
 
 ## Limits
 

@@ -1246,20 +1246,23 @@ Notes:
     harm `G(h)`. So the rule is "refresh when the harm exceeds the
     price of room", and the most harmed source goes first. That agrees
     with the Kadota rule, which ranks by the square of the age.
-  - **With `D > 0` the two are not equal.** For the square shape,
-    `h × g(h) − G(h)` is `w × (h² − D²) ÷ 2`, with
-    `w = 2 × K ÷ (C − D)²`. That is the harm plus `w × D × (h − D)`.
-    The rank is higher than the harm, because a cycle also holds the
-    time before `D`, which costs nothing.
-  - **The argument needs a `D` that moves with the refresh.** It assumes
-    that a later start makes every later cycle start later. That holds
-    when `D` counts from the last refresh: "this data is good for a
-    time `D`". It does not hold when `D` is a time on the calendar, as
-    for a source that publishes on a schedule. A late refresh there
-    does not move the next publication, so it saves no room. Such a
-    refresh is one unit of work for each publication. It ranks by its
-    cost rate, as a request does, and a separate test decides whether
-    to skip a publication. This case is not checked.
+  - **This argument holds for `D = 0` only.** It assumes that a later
+    start makes every later cycle start later. With `D = 0` the age
+    counts from the last refresh, so that is true.
+  - **With `D > 0`, the reference time plus `D` is a time on the
+    calendar:** the source publishes on a schedule. A late refresh does
+    not move the next publication, so it saves no room. Such a refresh
+    is one unit of work for each publication, and it needs two parts.
+    - The rank is its cost rate, as for a request.
+    - A keep test: it starts only while the harm that it avoids before
+      the next publication is above the price of its room. After that,
+      the scheduler skips this publication and waits for the next one.
+    - In a small exact model, the two parts are 1% to 3% above the best
+      policy in five of six cases, with a fitted price. The cost rate
+      alone, and the net rate of the `D = 0` kind, are far worse. See
+      "Checks of the ideal model".
+    - The keep test needs the time of the next publication. The fields
+      do not give it yet.
   - For a straight line, `h × g(h) − G(h)` is zero. A refresh with a
     constant cost rate is never worth its room by this test. That is a
     second reason for the curve.
@@ -1762,6 +1765,8 @@ sizes that are not known, a bucket, and a price that is learned well.
    expiries, and it has no effect in the simulation. Whether a rank is
    divided by the size. How the scheduler learns the price. See "Checks
    of the ideal model".
+   For a source that publishes on a schedule: the field for the time of
+   the next publication, and its price.
 6. **Levels in the simpler scheduler.** How many levels, whether the
    level moves in steps, and how much the scheduler loses against
    amounts. Also: whether the simpler scheduler needs a guarantee
