@@ -1,16 +1,19 @@
 # Hand-off: two tasks on the "combined scheduler" candidate
 
-- **Task A:** add a start test for a refresh to the candidate.
-- **Task B:** test the token bid and the blend of the candidate in a
-  simulation that has a token bucket.
+- **Task A:** add a start test for a refresh.
+- **Task B:** test the token bid and the blend in a simulation that has
+  a token bucket.
 
 The tasks are independent. Do Task A first, because it is smaller.
 
-References in this folder: `sim.ts` (`waitingCaused`, `poissonExcess`,
-`demand`, `candidatePolicy`, `bound`), `mdp.py`, `slots_model.py`, and
-the findings in `README.md`. `sim.ts` uses time units, not
-milliseconds. A source there has the harm `w × age² ÷ 2`, so
-`w ÷ 2 = K ÷ C²`. Where a task needs a price, use `bound(sc).price`.
+Make all changes in the Python files of the candidate (`model.py` and
+`policies/`). Use the harness that you have for those files. Another
+session ports your result to a TypeScript simulation, so keep each
+change in a pure function with plain inputs.
+
+Symbols: a request has the weight `I`, the due time `D`, the expiry
+`E` and the ratio `r`. A refresh has the weight `K`, `D` and the end
+`C`. `age` is the time since `ref`. Time is in milliseconds.
 
 ## Task A: the start test for a refresh
 
@@ -19,123 +22,124 @@ milliseconds. A source there has the harm `w × age² ÷ 2`, so
 A refresh with `D = 0` may start only when:
 
 ```
-harm(j, age) > waiting_caused(size, held)
+harm(j, age) > waiting_caused(ctx, j.size)
 ```
 
 - `age` is the age at the moment of the decision, not at completion.
-- `size` is the estimated duration of the refresh.
-- `held = refreshes that run now + 1`. The 1 is this refresh.
-- `avail = slots − held`: the slots that remain for requests.
+- `held = ctx.refreshes_running + 1`. The 1 is this refresh.
+- `avail = ctx.slots − held`: the slots that remain for requests.
 
-Three values describe the request load. The caller gives them or
-estimates them from recent arrivals:
+Three values describe the request load:
 
-- `rate`: requests that arrive for each unit of time, over all classes.
-- `load = Σ over classes of (rate of class × size of class)`. It is the
-  mean count of slots that requests want. It has no unit.
-- `cost_rate`: the mean of `I × f ÷ D` over the classes, weighted by
-  the rate of each class. It is the value that one request loses for
-  each unit of time that it waits before its due time.
+- `request_rate`: requests that arrive for each millisecond, over all
+  classes.
+- `request_load = Σ over classes of (rate of class × size of class)`.
+  It is the mean count of slots that requests want. It has no unit.
+- `request_cost_rate`: the mean of `I × f ÷ D` over the classes,
+  weighted by the rate of each class, with
+  `f = r × D ÷ (E − D + r × D)`. For a class with `D = E`, `f` is
+  `cliff_f`. It is the value that one request loses for each
+  millisecond that it waits before its due time.
 
 Then:
 
-```
-if avail >= 1:
-    waiting_caused = cost_rate × poisson_excess(load, avail) × size
-else:
-    slack = max(0.1, 1 − load ÷ max(1, avail + 1))
-    waiting_caused = cost_rate × rate × size² ÷ (2 × slack)
-```
-
-`poisson_excess(rho, k)` is the mean of `max(0, N − k)` for a Poisson
-`N` with the mean `rho`:
-
 ```python
 def poisson_excess(rho, k):
+    """Mean of max(0, N - k) for a Poisson N with the mean rho."""
     p = exp(-rho)
-    below = 0.0          # sum over n <= k of (k - n) × p(n)
+    below = 0.0          # sum over n <= k of (k - n) * p(n)
     for n in range(k + 1):
         below += (k - n) * p
         p *= rho / (n + 1)
     return rho - k + below
+
+
+def waiting_caused(ctx, size):
+    avail = ctx.slots - (ctx.refreshes_running + 1)
+    if avail >= 1:
+        return ctx.request_cost_rate * poisson_excess(ctx.request_load, avail) * size
+    slack = max(0.1, 1.0 - ctx.request_load / max(1, avail + 1))
+    return ctx.request_cost_rate * ctx.request_rate * size * size / (2.0 * slack)
 ```
 
-The functions `waitingCaused`, `poissonExcess` and `demand` in `sim.ts`
-are the reference. Port them. Do not write a new derivation.
+Use this form as it is. Do not write a new derivation.
 
-### Where it goes in the candidate
+### The changes
 
-1. Add to `Context` in `model.py`: `refreshes_running: int`,
-   `request_rate: float`, `request_load: float`,
-   `request_cost_rate: float`. Give each a default that turns the test
-   off, so that present callers still work.
-2. Add `waiting_caused` and `poisson_excess` to `model.py`.
-3. Apply the test in `policies/combined.py`, in `score`, before the
-   blend. When the test fails, return `0.0`. Do not change the score
-   when the test passes.
-4. Apply it to a refresh with `D = 0` only. Add a parameter that also
-   applies it to a refresh with `D > 0`, with the default off. For
-   `D > 0` the left side is the harm that a start now avoids before the
-   next publication, not `harm(j, age)`.
+1. **`model.py`, `Context`.** Add `refreshes_running: int = 0`,
+   `request_rate: float = 0.`, `request_load: float = 0.` and
+   `request_cost_rate: float = 0.`. With these defaults
+   `waiting_caused` is zero, so present callers do not change.
+2. **`model.py`.** Add `poisson_excess` and `waiting_caused`.
+3. **`policies/combined.py`, `score`.** For a refresh with `D = 0`,
+   apply the test before the blend. Return `0.0` when the test fails.
+4. **A price in the rank.** Add an optional `price` to `score`, and
+   pass it to `delay_rate` for a refresh with `D = 0`. `delay_rate`
+   already accepts it. Its unit is the cost of the whole job:
+   `price of one slot for one millisecond × size`.
+5. **The test replaces the price check.** With a price, the score of a
+   young refresh is zero or negative. Do not treat that as "do not
+   start". When the start test passes and the score is not above zero,
+   return `1e-300`, so that the refresh starts only if no request
+   wants the slot.
+6. **Do not add `price × size` to the right side of the test.**
+7. **`D > 0`.** Add a parameter `start_test_for_calendar`, with the
+   default off. When it is on, the left side of the test is the harm
+   that a start now avoids before the next publication:
+   `harm(j, age + until_next) − harm(j, age + size)`, with
+   `until_next = max(time to the next publication, size)`.
+8. **The harness.** Give `Context` the true values of the three load
+   numbers from the scenario. Also add an estimate from the arrivals
+   of a recent window, behind a switch.
 
-### What the test replaces
+Do not change the rank of a request.
 
-A rank with a price makes a refresh wait until
-`delay_rate(j, age, price) > 0`. The start test replaces that check. Do
-not apply both checks.
+### Forms that failed before
 
-- Keep the price inside the rank: `delay_rate(j, age, price)` stays the
-  score of a `D = 0` refresh when the caller gives a price.
-- Start the refresh when the start test passes, also when that score is
-  zero or negative, if no request has a higher score. A score of zero
-  means "do not start" in the candidate, so return a small positive
-  number in that case.
-- Do not add `price × size` to the right side of the test. That form
-  was worse in every exact case.
+Do not use these in place of the rule.
 
-### Forms that failed
-
-Do not use these as a replacement. They are recorded in `README.md`.
-
-- A cost rate of `I ÷ E` in place of `I × f ÷ D`: up to 31% above the
-  bound, against 1% to 6%.
+- A cost rate of `I ÷ E` in place of `I × f ÷ D`.
 - The value that each request loses by its own value function for its
-  expected wait (rules K and L): worse in 13 of 20 scenarios.
-- A fixed limit on the slots that refreshes hold: good where requests
-  are costly, and 10% worse where requests are cheap.
+  expected wait.
+- A fixed limit on the slots that refreshes hold.
 
 ### Checks
 
 1. **Unit tests.**
    - `poisson_excess(rho, 0) == rho`.
    - `poisson_excess` falls when `k` grows, and it is never negative.
-   - `waiting_caused` grows when `held` grows, for a fixed size.
+   - `waiting_caused` grows when `refreshes_running` grows.
    - With a request rate of zero, every refresh with harm above zero
      passes.
-2. **Port to `sim.ts`.** Add a rule "O. N with the start test": the
-   candidate's score with the price, and the start test of rule E.
-   `candidatePolicy` is the function to extend.
-3. **Run** `node --experimental-strip-types sim.ts --candidate`, with
-   rule O added to the list that `--candidate` selects.
-4. **Expected result.** Rule O is at or below rule N in most scenarios,
-   by 1 to 4 points for 8 and 32 slots. Rule O does not have a keep
-   test for a request, so it stays above rule E where expiries are
-   short. If rule O is worse than rule N in more than 3 of 20
-   scenarios, stop and report. Do not tune the formula to pass.
-5. **Calendar sources.** Run `--candidate --calendar` with the test on
-   and off for `D > 0`. Report both. The test was mixed there: it costs
-   45 points in one scenario with 32 slots.
+   - With the default `Context`, every score equals its present value.
+2. **Simulation.** Compare three policies in your harness, for pools
+   of 2, 8 and 32 slots, with request loads of 0.3, 0.6, 0.9 and 1.2
+   of the slots, and sources with `D = 0`:
+   - P0: the present candidate.
+   - P1: the candidate with the price in the rank, and a refresh
+     starts only when its score is above zero.
+   - P2: P1 with the start test in place of that check.
+3. **Expected result,** from a TypeScript simulation of the same
+   rules: P1 is far below P0. P2 is at or below P1 in most scenarios,
+   by 1 to 4 percent of the cost for 8 and 32 slots. If P2 is worse
+   than P1 in more than a few scenarios, stop and report. Do not tune
+   the formula.
+4. **Calendar sources.** Run with `start_test_for_calendar` on and
+   off. Report both. The earlier result was mixed.
 
 ### Report
 
-- The table of rules N, O and E for the 20 scenarios, as percent above
-  the lower bound, with the spread of the seeds.
-- Each scenario in which O is worse than N.
-- The estimate that you used for `rate`, `load` and `cost_rate`. State
-  if they are the true values of the scenario or estimates from
-  arrivals. If you add an estimate from arrivals, report both.
+- The table of P0, P1 and P2 for each scenario, with the spread of the
+  seeds.
+- Each scenario in which P2 is worse than P1.
+- The results with true load numbers and with estimated load numbers.
+- The price that you used and how you got it.
 
 ## Task B: test the token bid and the blend
+
+Two properties of `policies/renewal_value.py` and
+`policies/combined.py` look wrong. Nobody has measured their effect.
+Measure it. Do not assume that they are wrong.
 
 ### The two suspect properties
 
@@ -156,114 +160,114 @@ Do not use these as a replacement. They are recorded in `README.md`.
 
 ### Step 1: direct checks, with no simulation
 
-Write these as tests against the present code. Each is expected to
-fail. Report the size of each failure.
+Write these as tests against the present code. Report the numbers.
 
 - **Continuity in `D`.** Take one refresh with `D = 0`. Make copies
   with `D = 10⁻⁶ × C`, `10⁻³ × C` and `10⁻² × C`, the same `K`, `C` and
-  `size`, and the same time since the last delivered data. Compute the
-  score of each from `combined.score` for three values of `refill`:
-  zero, half of `size ÷ slots`, and twice `size ÷ slots`. Report the
-  ratio of each score to the score at `D = 0`.
+  `size`, and the same time since the last delivered data. Compute
+  `combined.score` of each for three values of `refill`: zero, half of
+  `size ÷ slots`, and twice `size ÷ slots`. Report the ratio of each
+  score to the score at `D = 0`.
 - **One scale in a decision.** Take two requests that differ only in
-  size, by a factor of 4, and one refresh. For a `refill` between the
-  two values of `size ÷ slots`, compute the three scores. Then move
-  `refill` across that range in 20 steps. Report each step at which
-  the order of the three jobs changes.
+  size, by a factor of 4, and one refresh. Move `refill` in 20 steps
+  across the range between the two values of `size ÷ slots`. Report
+  each step at which the order of the three jobs changes.
 
 ### Step 2: a simulation with a bucket
 
-Extend `sim.ts`, or write a simulation in Python beside the candidate.
-State which you chose and why. Requirements:
+Add a token bucket to your harness.
 
 - **Two resources.** A job starts only when a slot is free and the
   bucket has a token. Each job takes one token. The bucket gains one
-  token each `refill` time units, to a capacity `B`.
-- **`Context`.** Give the candidate true values: `wait` as the mean
-  time between starts over a recent window, `refill`, `slots`,
-  `queued` and `queued_work` from the queue.
+  token each `refill` milliseconds, to a capacity `B`.
+- **`Context`.** Give true values: `wait` as the mean time between
+  starts over a recent window, `refill`, `slots`, `queued` and
+  `queued_work` from the queue.
 - **Scenarios.** Vary these, one at a time from a middle case:
   - `refill ÷ (mean size ÷ slots)`: 0, 0.25, 0.5, 1, 2, 4. At 0 the
     bucket never binds. At 4 the slots never bind.
   - Slots: 2, 8, 32.
-  - Request load: 0.3, 0.9, 1.2 of the binding resource.
-  - Sizes: all equal, and a mix that differs by a factor of 8. The mix
-    is the case that the blend for each job affects.
+  - Request load: 0.3, 0.9 and 1.2 of the binding resource.
+  - Sizes: all equal, and a mix that differs by a factor of 8.
   - Sources: `D = 0` only, `D > 0` only, and both. Add a case in which
     half of the sources have `D = 0` and half have `D = 0.01 × C`, with
     all other fields equal.
-  - Bucket capacity `B`: 1, and 10.
-- **Seeds.** At least 3 for each scenario. Report the spread.
+  - Bucket capacity `B`: 1 and 10.
+- **Seeds.** At least 3 for each scenario.
 - **Length.** Long enough that the spread of the seeds is under 3% in
   the middle case. Remove a warm-up period.
+- **Cost.** For each millisecond: the request value that is lost,
+  against a start at age zero, plus the harm that accrues.
 
-### Step 3: the variants to compare
+### Step 3: the variants
+
+Write each variant as a score function with the signature of
+`combined.score`.
 
 | Name | Change from the candidate |
 | --- | --- |
 | C0 | None |
 | C1 | The `D = 0` token bid uses the form of `D > 0`: `delay_rate(j, t) × wait ÷ cost` |
 | C2 | The `D > 0` token bid uses the form of `D = 0`: the harm that a start now removes, `÷ cost` |
-| C3 | One blend fraction for a decision: `refill ÷ (mean size of the jobs that wait ÷ slots)`, limited to 0 to 1 |
-| C4 | One blend fraction from the state: 1 when the bucket is empty or has fewer tokens than free slots, and 0 in the other case |
+| C3 | One blend fraction for a decision: `refill ÷ (mean size of the ready jobs ÷ slots)`, limited to 0 to 1 |
+| C4 | One blend fraction from the state: 1 when the bucket has fewer tokens than free slots, and 0 in the other case |
 | C5 | The better of C1 and C2, with the better of C3 and C4 |
 | S | The slot bid alone (`policies/index.py`) |
 | T | The token bid alone (`policies/queue_bid.py`) |
 
-S and T are the controls. If the blend is of use, C0 must beat both S
-and T in the scenarios in which both resources bind.
-
-Give every variant the same price, or no price. Do not mix. The price
-is not the subject of this task.
+- C3 and C4 need a value for the decision. Add it to `Context`:
+  `blend: float | None = None`. The harness computes it once for each
+  decision. `None` keeps the present fraction for each job.
+- S and T are the controls. If the blend is of use, C0 beats both S
+  and T in the scenarios in which both resources bind.
+- Give every variant the same price, or no price. Do not mix.
 
 ### Step 4: a reference
 
-A variant that beats another variant can still be far from the best
-policy. Give at least one of these references.
+Give at least one of these.
 
 - **A lower bound.** Relax both limits so that each holds on average
   only: the mean count of busy slots is at most `slots`, and the mean
-  rate of starts is at most `1 ÷ refill`. Each limit has a price.
-  `bound`, `relaxedCost` and `sourceCost` in `sim.ts` do this for the
-  slots alone. Extend them with the second price, and find the two
-  prices that give the highest bound.
-- **The best policy of a very small case.** `mdp.py` in this folder
-  solves a model that is given as states, actions and steps.
-  `slots_model.py` shows how to state one. Add the count of tokens to
-  the state. Keep the model small: 1 or 2 slots, 2 sources, whole time
-  steps, a bucket capacity of 2.
+  rate of starts is at most `1 ÷ refill`. Give each limit a price,
+  `P` for a slot for one millisecond and `Q` for a start. Then each
+  job is a separate problem:
+  - A request is served at age zero when `I > P × size + Q`, and it is
+    dropped in the other case.
+  - A source with `D = 0` is refreshed each `T` milliseconds. Choose
+    `T` to make `(G(T) + P × size + Q) ÷ T` lowest, where `G(T)` is
+    the harm that accrues in one period.
+  - A source with `D > 0` is refreshed at each `k`-th publication, at
+    once. Choose the whole number `k` in the same way.
+  - The bound is the sum of these costs, minus `P × slots` and
+    `Q ÷ refill`. Find the `P` and `Q`, not below zero, that make it
+    highest.
+- **The best policy of a very small case.** State a model with 1 or 2
+  slots, 2 sources, whole time steps and a bucket capacity of 2, and
+  solve it by value iteration for the mean cost.
 
 The bound is loose for few slots and for bursts of publications. Say
-so where it applies. Do not read a large gap to the bound as a fault of
-the rule without a second reference.
+so where it applies.
 
 ### Report
 
-- The results of Step 1, as numbers.
+- The numbers of Step 1.
 - One table for each scenario: cost, percent above the reference, and
   the spread of the seeds, for C0 to C5, S and T.
-- An answer to each of these questions, with the scenarios that
-  support it:
+- An answer to each question, with the scenarios that support it:
   1. Does the blend (C0) beat S and T where both resources bind?
-  2. Does the scale change at `D = 0` cost anything? Compare C0 with C1
-     and C2 in the case with half of the sources at `D = 0.01 × C`.
+  2. Does the scale change at `D = 0` cost anything? Compare C0 with
+     C1 and C2 in the case with half of the sources at `D = 0.01 × C`.
   3. Does one fraction for a decision (C3 or C4) beat the fraction for
-     each job (C0) in the scenarios with mixed sizes?
+     each job (C0) with mixed sizes?
   4. Which variant do you recommend, and what does it cost against the
      reference?
-- The limits of the test: what the simulation does not model.
+- What the simulation does not model.
 
 ## Rules for both tasks
 
-- **Do not tune a formula until a test passes.** Report a result that
-  does not agree with this file. A wrong expectation in this file is a
-  useful result.
-- **Report measurements with their conditions:** scenario, seeds,
-  length of the run, and the reference.
-- **Do not change the candidate's rank for a request.** Its lookahead
-  for a wait of exponential length is a part that works.
-- **Do not edit `queue-aware-admission.md` or
-  `admission-model-sketch.md`.** Put new scripts and result files in
-  this folder, with a line for each in the table of `README.md`.
-- **Write prose in simplified technical English,** as the rest of this
-  folder does.
+- Do not tune a formula until a test passes. Report a result that does
+  not agree with this file.
+- Report each measurement with its scenario, seeds, run length and
+  reference.
+- Keep each change in a pure function, and list the functions that you
+  added or changed, so that the port is direct.
