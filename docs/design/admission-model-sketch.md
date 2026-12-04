@@ -1255,26 +1255,8 @@ Notes:
     refresh is not yet worth its room.
   - "Run first" in "A frame: value as a function of start time" ranks
     all work by the slope. That is wrong for a refresh.
-- **A small model supports the common scale.** We solved the model
-  exactly and compared five rules with the best policy, in nine cases.
-  - The model: one slot, calls of one time step, requests that arrive
-    at random with a constant cost rate, and two refresh sources with
-    the square shape and different weights. The price `P` comes from
-    the arrival rate and the weights.
-  - **All work by the slope:** the worst rule. In eight of nine cases
-    it costs 26% to several times more than the best policy, because it
-    refreshes too often and the requests wait.
-  - **Requests always first, refreshes by harm:** 0% to 11% above the
-    best policy.
-  - **The net cost rate against the cost rate of a request:** 0% to 2.7%
-    above the best policy, with no constant to tune.
-  - **Harm minus price against a multiple of the cost rate of a
-    request:** within 1% when the multiple is fitted for each case. The
-    best multiple goes from 0.5 to 16, so this rank has no fixed scale
-    against a request.
-  - The limits of the check: requests have no due time and no expiry,
-    all calls have one size, the pool has one slot, and the rule knows
-    the arrival rate. The script is not in the repository.
+- **Small models support the common scale.** See "Checks of the ideal
+  model".
 - `D` depends on the source of the data.
   - **The source publishes on a schedule.** A refresh before the next
     publication gains nothing. `D` is the time of that publication.
@@ -1692,6 +1674,39 @@ divides by size.
 - **Smallest-first can starve large units.** The salt that changes over
   time was the guard against that for the shed key.
 
+#### Checks of the ideal model
+
+The scripts and their results are in `checks/`, beside this file. Two
+exact models give the best policy of a very small case. A simulation
+covers 2 to 32 slots and compares each rule with a lower bound. The
+`README.md` there states the rules, the findings and the limits.
+
+What the checks show:
+
+- **A refresh ranks by its net rate,** and that rank compares with the
+  loss rate of a request. With different sizes and harm levels, the rule
+  is within 3% of the best policy in most cases.
+- **A rank of all work by the slope is poor** in every model.
+- **A request needs a keep test:** it starts only while its value is
+  above the price of its room. With the test, the rule is 2% to 9%
+  above the lower bound for 8 and 32 slots, at every load. Without it,
+  the rule is up to 26% above.
+- **A request that can expire soon needs a longer lookahead.** Where the
+  expiry is a few call times away, the loss of the next moment is a poor
+  rank near the limit: 25% to 50% above the best policy. The mean loss
+  over a window near the time to the expiry is within 3%. This supports
+  the lookahead of "Which work runs first", and it shows that the window
+  must grow with the wait.
+- **Several slots with long refreshes need a reserve.** The rank alone
+  is 17% above the best policy when requests are costly. A limit on the
+  slots that refreshes hold closes the gap there, and it costs 10% where
+  requests are cheap. The rule that sets the reserve is open.
+- **"Requests always first" fails** when the requests can fill the pool,
+  because the refreshes never run.
+
+What the checks do not show: a daily cycle, calls that fail, batches,
+sizes that are not known, and a price that is learned well.
+
 #### Open questions of the ideal model
 
 1. **What the importance level drives.** This is the choice between
@@ -1704,15 +1719,15 @@ divides by size.
    runs first".
 3. **The rule that sets the price of room,** for slots and for a bucket,
    under a daily cycle. No source covers our exact case. See "The price
-   of room".
+   of room". The checks show that a reserve for
+   requests is needed with several slots and long refreshes, and that a
+   fixed reserve is wrong when requests are cheap.
 4. **Whether the default `r = 0.2` of a request is right.** See "The
    two shapes of the ideal model, as formulas".
-5. **The rank of a refresh against a request, beyond the small
-   model.** In the model, the net cost rate of a refresh compares well
-   with the cost rate of a request. Not checked: requests with a due
-   time and an expiry, calls of different sizes, several slots, and a
-   price that the scheduler must learn. See "The two shapes of the
-   ideal model, as formulas".
+5. **The parts of the rank that the checks leave open.** The window of
+   the lookahead for a request, and its relation to the wait. Whether a
+   rank is divided by the size. How the scheduler learns the price. See
+   "Checks of the ideal model".
 6. **Levels in the simpler scheduler.** How many levels, whether the
    level moves in steps, and how much the scheduler loses against
    amounts. Also: whether the simpler scheduler needs a guarantee
