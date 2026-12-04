@@ -1751,14 +1751,14 @@ What the checks show:
   because the refreshes never run.
 - **Sources that publish on a schedule are harder,** in a simulation
   with 2 to 32 slots.
-  - The net rate of the `D = 0` kind is the worst rule in every
-    scenario but one. The cost rate with no skip is poor.
+  - The net rate of the `D = 0` kind is the worst rule in all but two
+    scenarios. The cost rate with no skip is poor.
   - The best rules skip publications. "Skip by the best cycle" takes
     each `k`-th publication of a source, with `k` from the price. A
     keep test at a quarter of the price is close to it. A keep test at
     the full price skips too much.
   - With publications spread in time, the best rule is 1.5% above the
-    lower bound at light load, and 9% to 40% above in the other
+    lower bound at light load, and 9% to 65% above in the other
     scenarios with 8 and 32 slots.
   - When all sources publish together, the best rule is 53% to 220%
     above the bound. For 2 slots it is 80% to 430% above.

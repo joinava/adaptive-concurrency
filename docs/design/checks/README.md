@@ -124,7 +124,7 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
 
 14. **In the simulation, a source on a schedule needs a rule that
     skips publications.** `results-calendar.md` has 28 scenarios.
-    - The net rate of the other kind (rule R) is the worst rule in 27
+    - The net rate of the other kind (rule R) is the worst rule in 26
       scenarios. The cost rate with no skip (S0) is 15% to 570% above
       the bound, except at light load with 32 slots.
     - "Skip by the best cycle" (V0) takes each `k`-th publication of a
@@ -138,7 +138,7 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
       above. With both kinds of source, V0 is 12% above.
     - All sources publish together: 53% to 220% above for 8 and 32
       slots.
-    - 2 slots: 80% to 470% above.
+    - 2 slots: 80% to 430% above.
     - The start test (U, W) helps in some scenarios and hurts in
       others. With 32 slots, load 0.9 and light demand it gives 71%
       against 27%.
