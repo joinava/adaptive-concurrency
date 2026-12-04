@@ -1239,11 +1239,27 @@ Notes:
     `G(T)` and a cost rate `g(T)`. The mean cost is `(G(T) + P) ÷ T`.
     It is lowest when `T × g(T) − G(T) = P`. So the rank of a refresh
     at age `h` is `h × g(h) − G(h)`, against the price of room.
-  - For the square shape, `h × g(h) − G(h)` equals the harm `G(h)`. So
-    the rule is "refresh when the harm exceeds the price of room", and
-    the most harmed source goes first. That agrees with the Kadota
-    rule, which ranks by the square of the age. The equality holds for
-    the square shape only.
+  - Here `h` is the time since the reference time, `P` is the price of
+    the room of one refresh (the price of one slot for one time unit,
+    times the size), and `G` and `g` count from `D`.
+  - For the square shape with `D = 0`, `h × g(h) − G(h)` equals the
+    harm `G(h)`. So the rule is "refresh when the harm exceeds the
+    price of room", and the most harmed source goes first. That agrees
+    with the Kadota rule, which ranks by the square of the age.
+  - **With `D > 0` the two are not equal.** For the square shape,
+    `h × g(h) − G(h)` is `w × (h² − D²) ÷ 2`, with
+    `w = 2 × K ÷ (C − D)²`. That is the harm plus `w × D × (h − D)`.
+    The rank is higher than the harm, because a cycle also holds the
+    time before `D`, which costs nothing.
+  - **The argument needs a `D` that moves with the refresh.** It assumes
+    that a later start makes every later cycle start later. That holds
+    when `D` counts from the last refresh: "this data is good for a
+    time `D`". It does not hold when `D` is a time on the calendar, as
+    for a source that publishes on a schedule. A late refresh there
+    does not move the next publication, so it saves no room. Such a
+    refresh is one unit of work for each publication. It ranks by its
+    cost rate, as a request does, and a separate test decides whether
+    to skip a publication. This case is not checked.
   - For a straight line, `h × g(h) − G(h)` is zero. A refresh with a
     constant cost rate is never worth its room by this test. That is a
     second reason for the curve.
@@ -1253,6 +1269,12 @@ Notes:
     `(h × g(h) − G(h) − P) ÷ h`. It has the unit of a cost rate, so it
     compares with the cost rate of a request. It is negative while the
     refresh is not yet worth its room.
+  - **The price in the checks comes from the load.** It is the price at
+    which the room that all work wants equals the slots. At a price,
+    each source wants one refresh in each best period, and a request
+    wants room only while its importance is above the price of its
+    room. This needs the arrival rates and the weights. A scheduler
+    does not know them, so it must learn the price.
   - "Run first" in "A frame: value as a function of start time" ranks
     all work by the slope. That is wrong for a refresh.
 - **Small models support the common scale.** See "Checks of the ideal

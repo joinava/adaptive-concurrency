@@ -46,6 +46,9 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
   the requests, and it grows with the square of the size when the
   refresh takes the last slot. The cost rate of a waiting request in it
   is the loss rate before the due time.
+- **Every source has `D = 0`:** stale data costs from the start of the
+  age. The form `harm − price` holds for that case only. See the sketch
+  for `D > 0`.
 - **The price** comes from the relaxed problem, except where a table
   says "fitted" or "learned".
 
