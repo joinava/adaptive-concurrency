@@ -1,81 +1,18 @@
 # Hand-off: two tasks on the "combined scheduler" candidate
 
-This file gives two tasks to an agent that did not see the design
-discussion. Read all of it before you start.
-
 - **Task A:** add a start test for a refresh to the candidate.
 - **Task B:** test the token bid and the blend of the candidate in a
   simulation that has a token bucket.
 
 The tasks are independent. Do Task A first, because it is smaller.
 
-## Background
-
-### The candidate
-
-The candidate is a folder named `Combined scheduler`. It is not in this
-repository. Ask the user for it if you do not have it.
-
-| File | Content |
-| --- | --- |
-| `model.py` | `Job`, `Context`, `value`, `harm`, `delay_rate`, `reference_after_success` |
-| `policies/index.py` | `score`: the bid for a pool of slots |
-| `policies/renewal_value.py` | `score`: the bid for a token, for a refresh |
-| `policies/queue_bid.py` | `score`: the bid for a token, for a request |
-| `policies/combined.py` | `score`: the blend of the two bids |
-
-Time is in milliseconds in the candidate. The scheduler starts the job
-with the highest score. A score of zero means "do not start".
-
-### The model
-
-Work is of two kinds. `age` is the time since the reference time `ref`.
-
-- **Request.** Fields: weight `I`, due time `D`, expiry `E`, ratio `r`.
-  Its value falls with the age of its start, and it is zero from `E`.
-  `value(j, age)` in `model.py` is the function.
-  - The early loss is `f = r × D ÷ (E − D + r × D)`.
-  - The slope before `D` is `I × f ÷ D`.
-- **Refresh.** Fields: weight `K`, `D`, end `C`. Stale data does harm
-  `K × ((age − D) ÷ (C − D))²`. `harm(j, age)` is the function.
-  - `D = 0`: the age counts from the last success. A late refresh makes
-    the next refresh late too.
-  - `D > 0`: the source publishes each `D` milliseconds. A late refresh
-    does not move the next publication.
-
-The cost of a policy for each unit of time is the request value that is
-lost plus the harm that accrues. Lower is better.
-
-### The reference simulation
-
-`sim.ts` in this folder is a simulation of a pool of slots. `README.md`
-in this folder states its rules and findings. Read "The rules" and
-findings 4, 7, 8, 14 and 16 before you start.
-
-- Run: `node --experimental-strip-types sim.ts [flags] [name filters]`.
-- Rule E in `sim.ts` is the best rule for sources with `D = 0`. It has a
-  keep test for a request and a start test for a refresh.
-- Rule M is a port of the candidate. Rule N is M with a price.
-- `sim.ts` uses time units, not milliseconds. A source there has the
-  fields `w` and `size`, and its harm is `w × age² ÷ 2`. So
-  `w ÷ 2 = K ÷ C²`.
-
-### The price
-
-Several rules need a price `P`: the cost of one slot for one unit of
-time. In `sim.ts`, `bound(sc).price` gives it from the arrival rates and
-the weights. How a real scheduler learns `P` is an open question. Do
-not solve it in these tasks. Use the given price where a task needs one.
+References in this folder: `sim.ts` (`waitingCaused`, `poissonExcess`,
+`demand`, `candidatePolicy`, `bound`), `mdp.py`, `slots_model.py`, and
+the findings in `README.md`. `sim.ts` uses time units, not
+milliseconds. A source there has the harm `w × age² ÷ 2`, so
+`w ÷ 2 = K ÷ C²`. Where a task needs a price, use `bound(sc).price`.
 
 ## Task A: the start test for a refresh
-
-### Purpose
-
-A refresh cannot be stopped after it starts. When refreshes hold the
-last free slots, the requests that arrive next must wait. The start
-test lets a refresh start only when its harm is above the cost of that
-waiting. It keeps a reserve of slots for requests, and the reserve
-grows with the request load.
 
 ### The rule
 
@@ -122,15 +59,6 @@ def poisson_excess(rho, k):
         p *= rho / (n + 1)
     return rho - k + below
 ```
-
-Meaning of the two cases:
-
-- **`avail ≥ 1`.** Requests still have slots. The count of requests
-  above those slots at a moment is `poisson_excess`. Each waits for the
-  duration of the refresh.
-- **`avail ≤ 0`.** The refresh takes the last slot. `rate × size`
-  requests arrive during it and each waits `size ÷ 2` on average. The
-  division by `slack` adds the time that the queue needs to empty.
 
 The functions `waitingCaused`, `poissonExcess` and `demand` in `sim.ts`
 are the reference. Port them. Do not write a new derivation.
@@ -208,14 +136,6 @@ Do not use these as a replacement. They are recorded in `README.md`.
   arrivals. If you add an estimate from arrivals, report both.
 
 ## Task B: test the token bid and the blend
-
-### Purpose
-
-`sim.ts` has no token bucket. So three parts of the candidate have no
-test: `policies/queue_bid.py`, `policies/renewal_value.py`, and the
-blend in `policies/combined.py`. Two properties of those parts look
-wrong, and nobody has measured their effect. Measure it. Do not assume
-that they are wrong.
 
 ### The two suspect properties
 
