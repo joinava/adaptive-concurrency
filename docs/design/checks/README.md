@@ -12,6 +12,9 @@ Each script prints the tables in its `results-*.md` file.
 | `sim.ts` | Simulation, with a lower bound | All of these together, 2 to 32 slots | `node --experimental-strip-types sim.ts > results-sim.md` |
 | `sim.ts --rollout` | Simulation, with a planner | The cases with 2 slots | `node --experimental-strip-types sim.ts --rollout > results-planner.md` |
 
+| `sim.ts --calendar` | Simulation, with a lower bound | Sources that publish on a schedule, 2 to 32 slots | `node --experimental-strip-types sim.ts --calendar > results-calendar.md` |
+| `sim.ts --calendar --rollout` | Simulation, with a planner | The schedule cases with 2 slots | `node --experimental-strip-types sim.ts --calendar --rollout "2 slots" > results-calendar-planner.md` |
+
 `mdp.py` is the solver that the two Python scripts share. The Python
 scripts need `numpy`. Each run takes 5 to 10 minutes.
 
@@ -78,6 +81,12 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
    The mean loss over a window near the time to the expiry is 0% to 3%
    above the best policy in all nine cases. The window acts as a scale
    between a request and a refresh, and it was fitted, as was the price.
+   **The keep test gives most of that gain for a ramp.** With the keep
+   test, a window of one step is 2% to 5% above the best policy in five
+   of the six cases with a ramp, and 9% in one. A window of 6 steps
+   gives the same result with and without the keep test. In two of the
+   three cases with a cliff, the keep test does not help a window of
+   one step (about 14% above), and the long window is still necessary.
 6. **"Requests always first" fails when the requests can fill the
    pool.** The refreshes then never run.
 7. **In the simulation, the keep test matters most.** With it, the rule
@@ -112,6 +121,33 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
     best policy in five of six cases, and 13% in a case with far too
     much work. The cost rate alone is 5% to 600% above. The net rate of
     the other kind is 7% to 56% above.
+
+14. **In the simulation, a source on a schedule needs a rule that
+    skips publications.** `results-calendar.md` has 28 scenarios.
+    - The net rate of the other kind (rule R) is the worst rule in 27
+      scenarios. The cost rate with no skip (S0) is 15% to 570% above
+      the bound, except at light load with 32 slots.
+    - "Skip by the best cycle" (V0) takes each `k`-th publication of a
+      source, with `k` from the price. A keep test at 0.25 × the price
+      (S0.25) is close to it. A keep test at the full price is worse,
+      so the price of the small exact model does not transfer.
+    - Publications spread in time, 32 slots: 1.5% above the bound at
+      light load. The best rule in the three other scenarios is 20% to
+      26% above.
+    - Publications spread in time, 8 slots: the best rule is 9% to 65%
+      above. With both kinds of source, V0 is 12% above.
+    - All sources publish together: 53% to 220% above for 8 and 32
+      slots.
+    - 2 slots: 80% to 470% above.
+    - The start test (U, W) helps in some scenarios and hurts in
+      others. With 32 slots, load 0.9 and light demand it gives 71%
+      against 27%.
+15. **The bound is loose for a schedule.** It assumes a refresh at the
+    moment of each publication, with no waiting. A burst of
+    publications makes that impossible. The planner on the 2-slot
+    scenarios gains up to 25% in the light scenarios and nothing clear
+    in the others, and its runs are short and differ much between
+    seeds. So the distance from the best policy is not known here.
 
 ## Limits
 

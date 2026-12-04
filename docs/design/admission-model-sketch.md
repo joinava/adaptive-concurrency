@@ -1261,6 +1261,11 @@ Notes:
       policy in five of six cases, with a fitted price. The cost rate
       alone, and the net rate of the `D = 0` kind, are far worse. See
       "Checks of the ideal model".
+    - In the simulation the same two parts are much better than the
+      other rules, but the keep test is hard to set. A second form
+      needs no harm estimate: the scheduler takes each `k`-th
+      publication of a source, and `k` comes from the price. See
+      "Checks of the ideal model".
     - The keep test needs the time of the next publication. The fields
       do not give it yet.
   - For a straight line, `h × g(h) − G(h)` is zero. A refresh with a
@@ -1716,12 +1721,18 @@ What the checks show:
   above the price of its room. With the test, the rule is 2% to 9%
   above the lower bound for 8 and 32 slots, at every load. Without it,
   the rule is up to 26% above.
-- **A request that can expire soon needs a longer lookahead.** Where the
-  expiry is a few call times away, the loss of the next moment is a poor
-  rank near the limit: 25% to 50% above the best policy. The mean loss
-  over a window near the time to the expiry is within 3%. This supports
-  the lookahead of "Which work runs first", and it shows that the window
-  must grow with the wait.
+- **A request that can expire soon needs a keep test or a longer
+  lookahead.** Where the expiry is a few call times away and the pool
+  has one slot, the loss of the next moment is a poor rank near the
+  limit: 25% to 52% above the best policy. Most of that loss is work
+  that starts when it is no longer worth its room.
+  - With the keep test, the same short lookahead is 2% to 5% above the
+    best policy in the shapes with a ramp, and 9% in one.
+  - The mean loss over a window near the time to the expiry is within
+    1% in those shapes, with or without the keep test.
+  - A cliff still needs the longer window: the keep test does not help
+    in two of three cliff cases (about 14% above).
+  - In the simulation the window has no effect.
 - **Several slots with long refreshes need a reserve, and a start test
   gives it.** The rank alone is 17% above the best policy when requests
   are costly. The test: a refresh starts only when its harm is above the
@@ -1738,6 +1749,25 @@ What the checks show:
   most. So most of that gap is the bound.
 - **"Requests always first" fails** when the requests can fill the pool,
   because the refreshes never run.
+- **Sources that publish on a schedule are harder,** in a simulation
+  with 2 to 32 slots.
+  - The net rate of the `D = 0` kind is the worst rule in every
+    scenario but one. The cost rate with no skip is poor.
+  - The best rules skip publications. "Skip by the best cycle" takes
+    each `k`-th publication of a source, with `k` from the price. A
+    keep test at a quarter of the price is close to it. A keep test at
+    the full price skips too much.
+  - With publications spread in time, the best rule is 1.5% above the
+    lower bound at light load, and 9% to 40% above in the other
+    scenarios with 8 and 32 slots.
+  - When all sources publish together, the best rule is 53% to 220%
+    above the bound. For 2 slots it is 80% to 430% above.
+  - The bound is loose there. It assumes a refresh at the moment of
+    each publication, and a burst of publications makes that
+    impossible. So these numbers do not show how far the rule is from
+    the best policy.
+  - The start test is mixed: it helps in some scenarios and costs up to
+    45 points in one.
 
 What the checks do not show: a daily cycle, calls that fail, batches,
 sizes that are not known, a bucket, and a price that is learned well.
@@ -1766,7 +1796,8 @@ sizes that are not known, a bucket, and a price that is learned well.
    divided by the size. How the scheduler learns the price. See "Checks
    of the ideal model".
    For a source that publishes on a schedule: the field for the time of
-   the next publication, and its price.
+   the next publication, the rule that skips a publication, the start
+   test, and a reference that is tighter than the lower bound.
 6. **Levels in the simpler scheduler.** How many levels, whether the
    level moves in steps, and how much the scheduler loses against
    amounts. Also: whether the simpler scheduler needs a guarantee
