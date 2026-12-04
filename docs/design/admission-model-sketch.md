@@ -1224,17 +1224,33 @@ Notes:
   `I × (1 − f) ÷ (E − D)`. The cost rate of a refresh is zero until
   `D`, and then it grows with the age:
   `2 × K × (t − D) ÷ (C − D)²`.
-- **A refresh may need a rank by its harm, not by its cost rate.** This
-  point is our own, and no source was read again for it. A refresh
-  differs from a request: its start sets the age back to zero, and the
-  need returns. Take a price `P` for each refresh, and a source that is
-  refreshed every `T`. The mean cost is the mean harm rate plus
-  `P ÷ T`. It is lowest when the harm at `T` equals `P`. So the rule is
-  "refresh when the harm exceeds the price of room", and the most
-  harmed source goes first. That agrees with the Kadota rule, which
-  ranks by the square of the age. It does not agree with "Run first" in
-  "A frame: value as a function of start time", which ranks by the
-  slope.
+- **A request and a refresh may need different ranks.** This point is
+  our own, and no source was read again for it.
+  - One concept covers both: the gain of a start now over the
+    alternative, for each unit of room. The loss that a unit already
+    has is sunk, for both kinds. The alternatives differ.
+  - **A request that waits still runs later,** and it then uses the
+    same room. So a delay only moves the work, and the gain of a start
+    now is the cost rate times the delay. The rank is the cost rate for
+    each unit of room.
+  - **A refresh that waits uses less room in total,** because its start
+    sets the age back to zero and the need returns. Take a price `P`
+    for each refresh, a source that is refreshed every `T`, a harm
+    `G(T)` and a cost rate `g(T)`. The mean cost is `(G(T) + P) ÷ T`.
+    It is lowest when `T × g(T) − G(T) = P`. So the rank of a refresh
+    at age `h` is `h × g(h) − G(h)`, against the price of room.
+  - For the square shape, `h × g(h) − G(h)` equals the harm `G(h)`. So
+    the rule is "refresh when the harm exceeds the price of room", and
+    the most harmed source goes first. That agrees with the Kadota
+    rule, which ranks by the square of the age. The equality holds for
+    the square shape only.
+  - For a straight line, `h × g(h) − G(h)` is zero. A refresh with a
+    constant cost rate is never worth its room by this test. That is a
+    second reason for the curve.
+  - Not checked: whether the two ranks are on one scale, so that one
+    queue can compare a request with a refresh. "Run first" in "A
+    frame: value as a function of start time" ranks all work by the
+    slope, which is wrong for a refresh by this argument.
 - `D` depends on the source of the data.
   - **The source publishes on a schedule.** A refresh before the next
     publication gains nothing. `D` is the time of that publication.
@@ -1667,9 +1683,10 @@ divides by size.
    of room".
 4. **Whether the default `r = 0.2` of a request is right.** See "The
    two shapes of the ideal model, as formulas".
-5. **Whether a refresh is ranked by its harm or by its cost rate.** The
-   square shape and the price of room point to the harm. See "The two
-   shapes of the ideal model, as formulas".
+5. **The rank of a refresh, and its scale against the rank of a
+   request.** A request ranks by its cost rate. A refresh seems to rank
+   by `h × g(h) − G(h)`, which is its harm for the square shape. See
+   "The two shapes of the ideal model, as formulas".
 6. **Levels in the simpler scheduler.** How many levels, whether the
    level moves in steps, and how much the scheduler loses against
    amounts. Also: whether the simpler scheduler needs a guarantee
