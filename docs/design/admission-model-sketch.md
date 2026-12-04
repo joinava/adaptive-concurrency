@@ -234,7 +234,10 @@ A pool reserves room in two ways.
 | Headroom | Keeps a unit of room free, so that short-tolerance work does not wait for a long call to end. | Calls with a tolerance up to the pool's threshold. |
 | Floor | Guarantees that urgent traffic cannot take all the room from work that must happen. | Work at or above an importance level. |
 
-Who can use a floor is in question. See "Problem 4: floors".
+The floor is replaced. The ideal model needs no floor, and a guarantee
+is only a candidate for the simpler scheduler. See "Problem 4: floors".
+The text about floors in this section, in "Lanes" and in "What an item
+carries" states the earlier model.
 
 Today the monorepo gets both from one label. It configures
 `PartitionedStrategy` with three partitions: the 60% share is headroom
@@ -755,7 +758,8 @@ of it: which waiting requests may fetch a token from a shared bucket.
 | Shares with borrowing, by one label | Kubernetes API Priority and Fairness; `PartitionedStrategy` |
 
 This table is older than the exploration below. "Problem 4: floors"
-records more of what these sources do with floors and shares.
+records more of what these sources do with floors and shares, and says
+why the ideal model needs no floor.
 
 The SRE book has one axis: its lowest level is work that can wait. That is
 sufficient when shed work can retry later against capacity that recovers.
@@ -873,19 +877,14 @@ puts importance above due time at all times, not only under overload.
 
 ### Problem 4: floors
 
-The sketch has two gaps and one conflict.
+The earlier sections give a pool a floor: room that is guaranteed to
+work at an importance level. Those sections did not state what the
+floor is a share of, or who uses it. The ideal model needs no floor, so
+these gaps are closed without an answer. See "Limits of the frame" in
+"A frame: value as a function of start time".
 
-- **Share of what.** A floor can be a share of all the room, a share of
-  the room outside headroom, or a count.
-- **Who uses it.** The sketch says "work at or above an importance
-  level". A floor protects a level from the levels above it, so this
-  looks wrong.
-- **Two orders in one pool.** A floor orders by importance. The rest of
-  the pool orders by due time. A floor also conflicts with shedding the
-  least important work first: shedding can empty the level that the
-  floor protects.
-
-What the literature does:
+A guarantee stays a candidate for the simpler scheduler. See "Which work
+runs first". What the literature does with a guarantee:
 
 - **A floor is a rate with time tags** (mClock, HFSC), not a count of
   slots.
@@ -1074,8 +1073,19 @@ Limits of the frame:
   cost of delay, or it waits behind all work that has a slope.
 - A refresh has no fixed function. Its function counts from the last
   success of its item of data, so it depends on the state of that item.
-- A floor is outside the sum. A floor is a guarantee. Headroom is inside
-  the model: see "The price of room".
+- The ideal model needs no floor. Headroom is inside the model: see
+  "The price of room".
+  - Kept work cannot starve. The loss of a refresh grows with its
+    staleness, and faster after the hinge. At some delay its loss for
+    each unit of room is above that of any request, and it runs.
+  - The condition: every kept unit has a loss that grows. See the first
+    limit.
+  - Shedding cannot empty a protected level. Shedding is expiry, and
+    kept work has no expiry.
+  - A floor on top of the sum can only lower the total value.
+  - A floor still protects against what the model assumes away: inputs
+    that are wrong, a simpler scheduler that can starve work, and
+    unfair shares between tenants (open point 15).
 - The exact problem has no practical online solution, so the scheduler
   uses rules that approximate it.
 
@@ -1253,6 +1263,9 @@ a first-pass reading, except where a line says "from memory".
   - A guaranteed rate for the deadline work, with a counter of the
     service that it is owed. Freshness work takes the remaining room.
     This form needs no common scale of value between the two kinds.
+    A floor is the same mechanism, seen from the side of the protected
+    work: a rate, with no credit for idle time, and with bounded
+    lending. See "Problem 4: floors".
 - **Levels against numbers.** Levels are ordinal, and a comparison of
   losses needs amounts. The rules that the theory gives use numbers.
   With levels the simpler scheduler can only approximate them.
@@ -1602,7 +1615,9 @@ divides by size.
    a curve.
 6. **Levels in the simpler scheduler.** How many levels, whether the
    level moves in steps, and how much the scheduler loses against
-   amounts. See "The fields of a unit" and "Which work runs first".
+   amounts. Also: whether the simpler scheduler needs a guarantee
+   against starvation, and what the guarantee costs in value. See "The
+   fields of a unit" and "Which work runs first".
 7. **How careful the test against the expiry is,** and what early notice
    of a refusal is worth. See "Shedding becomes early notice of expiry".
 8. **The source of the size of a unit,** and a number against a coarse
