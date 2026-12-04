@@ -64,6 +64,37 @@ def waiting_caused(ctx, size):
 
 Use this form as it is. Do not write a new derivation.
 
+**Known fault.** `waiting_caused` can fall when refreshes hold more
+slots, because its two cases use different models. A second form
+counts only the waiting that the loss of one slot adds, and it cannot
+fall:
+
+```python
+def waiting_added(ctx, size):
+    held = ctx.refreshes_running + 1
+    avail = max(0, ctx.slots - held)
+    added = poisson_excess(ctx.request_load, avail) - poisson_excess(ctx.request_load, avail + 1)
+    steady = ctx.request_cost_rate * added * size
+    if ctx.slots - held <= 0:
+        return max(steady, waiting_caused(ctx, size))
+    return steady
+```
+
+Add both forms behind a switch, and report both. In a TypeScript
+simulation the two were close: the second form was 2 points better
+with 32 slots and 1 to 3 points worse with short expiries.
+
+### The keep test comes first
+
+The start test helps only together with a keep test for a request. Add
+the keep test before the start test:
+
+- A request may start only while `value(j, age at delivery) >= price`,
+  where `price` is the price of the whole job:
+  `price of one slot for one millisecond × size`.
+- A request that fails the test stays in the queue until its expiry.
+  Return `0.0` for it.
+
 ### The changes
 
 1. **`model.py`, `Context`.** Add `refreshes_running: int = 0`,
@@ -108,7 +139,7 @@ Do not use these in place of the rule.
 1. **Unit tests.**
    - `poisson_excess(rho, 0) == rho`.
    - `poisson_excess` falls when `k` grows, and it is never negative.
-   - `waiting_caused` grows when `refreshes_running` grows.
+   - `waiting_added` does not fall when `refreshes_running` grows.
    - With a request rate of zero, every refresh with harm above zero
      passes.
    - With the default `Context`, every score equals its present value.
@@ -119,19 +150,23 @@ Do not use these in place of the rule.
    - P1: the candidate with the price in the rank, and a refresh
      starts only when its score is above zero.
    - P2: P1 with the start test in place of that check.
+   - P3: P1 with the keep test for a request.
+   - P4: P3 with the start test in place of that check.
 3. **Expected result,** from a TypeScript simulation of the same
-   rules: P1 is far below P0. P2 is at or below P1 in most scenarios,
-   by 1 to 4 percent of the cost for 8 and 32 slots. If P2 is worse
-   than P1 in more than a few scenarios, stop and report. Do not tune
-   the formula.
+   rules: P1 is far below P0. P2 is not better than P1: the start test
+   does not help without the keep test. P3 is below P1, most where
+   expiries are short or sources are many. P4 is at or below P3 in
+   most scenarios, by 1 to 4 percent of the cost for 8 and 32 slots.
+   If P4 is worse than P3 in more than a few scenarios, stop and
+   report. Do not tune the formula.
 4. **Calendar sources.** Run with `start_test_for_calendar` on and
    off. Report both. The earlier result was mixed.
 
 ### Report
 
-- The table of P0, P1 and P2 for each scenario, with the spread of the
-  seeds.
-- Each scenario in which P2 is worse than P1.
+- The table of P0 to P4 for each scenario, with the spread of the
+  seeds, for both forms of the start test.
+- Each scenario in which P4 is worse than P3.
 - The results with true load numbers and with estimated load numbers.
 - The price that you used and how you got it.
 

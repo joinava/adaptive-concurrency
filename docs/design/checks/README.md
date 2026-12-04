@@ -14,6 +14,8 @@ Each script prints the tables in its `results-*.md` file.
 
 | `sim.ts --start-tests` | Simulation, with a lower bound | The forms of the start test | `node --experimental-strip-types sim.ts --start-tests > results-start-test.md` |
 | `sim.ts --candidate` | Simulation, with a lower bound | The "combined scheduler" candidate against the rules | `node --experimental-strip-types sim.ts --candidate > results-candidate.md` |
+| `sim.ts --prices` | Simulation, with a lower bound | The source of the price | `node --experimental-strip-types sim.ts --prices > results-prices.md` |
+| `sim.ts --added` | Simulation, with a lower bound | A second form of the start test | `node --experimental-strip-types sim.ts --added > results-start-test-added.md` |
 | `sim.ts --calendar` | Simulation, with a lower bound | Sources that publish on a schedule, 2 to 32 slots | `node --experimental-strip-types sim.ts --calendar > results-calendar.md` |
 | `sim.ts --calendar --rollout` | Simulation, with a planner | The schedule cases with 2 slots | `node --experimental-strip-types sim.ts --calendar --rollout "2 slots" > results-calendar-planner.md` |
 
@@ -174,6 +176,33 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
     (`results-candidate-calendar.md`), M is close to the cost rate with
     no skip (S0). The port covers the score only: the time to the next
     start is a constant here, and the token bucket part is not tested.
+
+17. **The start test needs the keep test.** Without the keep test, the
+    start test does not help: rule P against rule A is equal or worse
+    in 15 of 20 scenarios (`results-prices.md`). The candidate with the
+    price and the start test (rule O) is worse than with the price
+    alone (rule N) in 9 of the 12 main scenarios, by 0.3 to 6 points.
+18. **The start test can fall when refreshes hold more slots.** Its two
+    cases use different models, and a short refresh that takes the last
+    slot can cost less than one that leaves a slot. Rule U counts only
+    the waiting that the loss of one slot adds, and it cannot fall
+    (`waitingAdded`, `results-start-test-added.md`). U is better than
+    rule E in 5 of 20 scenarios, by 2 points at 32 slots. It is worse
+    in 15, mostly by under 1 point, and by 1 to 3 points with short
+    expiries.
+19. **A price from estimated rates is as good as the price from true
+    rates.** Rules Q and R estimate the arrival rate of each class from
+    the arrivals, with a window of 100 or 1000 time units, and solve
+    the relaxed problem again each 5 time units. They are within 0.5
+    points of rule E in most of the 20 scenarios, 1.7 points worse at
+    most, and up to 1.6 points better. The rules know the fields of
+    each class and of each source, and the arrival rates are constant.
+20. **The Balance price works only near and above full load.** With the
+    start test (rule T) it is within 2 points of rule E at loads of 0.9
+    and 1.2, and 4 to 12 points worse at loads of 0.3 and 0.6 with 8
+    and 32 slots. With many sources it is 45% above the bound. With no
+    start test (rule S) it is 7% to 44% above. Its top value is the
+    highest importance for each unit of room, and it was not tuned.
 
 ## Limits
 
