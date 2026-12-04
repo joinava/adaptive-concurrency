@@ -12,6 +12,7 @@ Each script prints the tables in its `results-*.md` file.
 | `sim.ts` | Simulation, with a lower bound | All of these together, 2 to 32 slots | `node --experimental-strip-types sim.ts > results-sim.md` |
 | `sim.ts --rollout` | Simulation, with a planner | The cases with 2 slots | `node --experimental-strip-types sim.ts --rollout > results-planner.md` |
 
+| `sim.ts --start-tests` | Simulation, with a lower bound | The forms of the start test | `node --experimental-strip-types sim.ts --start-tests > results-start-test.md` |
 | `sim.ts --calendar` | Simulation, with a lower bound | Sources that publish on a schedule, 2 to 32 slots | `node --experimental-strip-types sim.ts --calendar > results-calendar.md` |
 | `sim.ts --calendar --rollout` | Simulation, with a planner | The schedule cases with 2 slots | `node --experimental-strip-types sim.ts --calendar --rollout "2 slots" > results-calendar-planner.md` |
 
@@ -98,6 +99,17 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
    above the bound for 8 and 32 slots. A start test with a higher cost
    rate for a waiting request (importance ÷ expiry) is worse: up to 31%
    above the bound.
+   **A start test that uses the value function of each request is not
+   better.** The start test prices all waiting at the loss rate before
+   the due time. Rule K replaces that with the value that each request
+   loses for its expected wait, from the same queue model
+   (`results-start-test.md`). K is better in 5 of 20 scenarios, by 1.2
+   points at most, and worse in 13. It is 5 to 8 points worse with
+   short expiries and 8 slots, with 128 sources, and with 32 slots.
+   Rule L also counts the requests that wait now, and it equals K. A
+   probable cause: the queue model counts too little waiting, and the
+   value function limits the loss of a long wait, so K starts a refresh
+   too easily. This cause is not tested.
 9. **For 2 slots, most of the gap to the bound is the bound.** The
    planner gains 1.5% at most over the rule with the keep test and the
    start test, in four scenarios.

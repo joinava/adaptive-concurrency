@@ -114,7 +114,7 @@ function poissonExcess(rho: number, k: number): number {
   return rho - k + below;
 }
 type Demand = { load: number; rate: number; costRate: number };
-function demand(sc: Scenario, costRate: "early" | "expiry"): Demand {
+function demand(sc: Scenario, costRate: "early" | "expiry" | "value" | "value+queue"): Demand {
   let load = 0;
   let rate = 0;
   let cost = 0;
@@ -135,6 +135,39 @@ function waitingCaused(sc: Scenario, d: Demand, size: number, held: number): num
   return d.costRate * poissonExcess(d.load, avail) * size;
 }
 
+/** The value that a request of the class `c` loses when its start moves from `t0` to
+ * `t0 + x`, as a mean over `x`. "exp": `x` is exponential with the mean `m`. "flat": `x`
+ * is uniform on 0 to `m`. */
+function meanLoss(c: RequestClass, t0: number, m: number, shape: "exp" | "flat"): number {
+  if (m <= 0) return 0;
+  const steps = 24;
+  let sum = 0;
+  for (let k = 0; k < steps; k++) {
+    const u = (k + 0.5) / steps;
+    const x = shape === "exp" ? -m * Math.log(1 - u) : m * u;
+    sum += value(c, t0) - value(c, t0 + x);
+  }
+  return sum / steps;
+}
+/** As `waitingCaused`, but each request that waits loses value by its own value function.
+ * The count of requests that wait and their mean wait come from the same queue model. */
+function valueLostToWaiting(sc: Scenario, d: Demand, size: number, held: number): number {
+  const avail = sc.slots - held;
+  let cost = 0;
+  if (avail <= 0) {
+    // The requests that arrive while the pool is full wait for half of the size on average.
+    const slack = Math.max(0.1, 1 - d.load / Math.max(1, avail + 1));
+    for (const c of sc.classes) cost += ((c.rate * size) / slack) * meanLoss(c, 0, size, "flat");
+    return cost;
+  }
+  const excess = poissonExcess(d.load, avail);
+  // The share of arrivals that find no free slot.
+  const blocked = Math.min(1, Math.max(1e-9, poissonExcess(d.load, avail - 1) - excess));
+  const wait = excess / (d.rate * blocked);
+  for (const c of sc.classes) cost += c.rate * size * blocked * meanLoss(c, 0, wait, "exp");
+  return cost;
+}
+
 // ---------- rules ----------
 
 const netRate = (s: Source, age: number, P: number) => (s.w * age * age * 0.5 - P * s.size) / (age * s.size);
@@ -151,7 +184,7 @@ type IndexOptions = {
   /** The window of the lookahead for a request, as a multiple of the time to its expiry. */
   window?: number;
   /** A refresh starts when its harm is above the waiting that it causes to requests. */
-  startTest?: "early" | "expiry";
+  startTest?: "early" | "expiry" | "value" | "value+queue";
   /** The rule for a source that publishes on a schedule. "renewal": the same rule as for
    * the other sources. "rate": rank by the cost rate. "keep": rank by the cost rate, and
    * start only while the harm that the refresh avoids before the next publication is
@@ -204,7 +237,22 @@ function indexPolicy(o: IndexOptions): Policy {
           if (avoided <= waitingCaused(sc, d, s.size, v.refreshesRunning + 1)) continue;
         }
       } else if (strict) {
-        if (o.startTest) {
+        if (o.startTest === "value" || o.startTest === "value+queue") {
+          d ??= demand(sc, "early");
+          let caused = valueLostToWaiting(sc, d, s.size, v.refreshesRunning + 1);
+          if (o.startTest === "value+queue") {
+            // The refresh takes one start, so each request that waits now moves back by
+            // the time between two starts.
+            const gap = d.load / d.rate / sc.slots;
+            for (const w of v.waiting) {
+              const c = sc.classes[w.cls];
+              const t = v.now - w.arrival;
+              if (o.keep && value(c, t) < P * w.size) continue;
+              caused += value(c, t) - value(c, t + gap);
+            }
+          }
+          if (s.w * age * age * 0.5 <= caused) continue;
+        } else if (o.startTest) {
           d ??= demand(sc, o.startTest);
           if (s.w * age * age * 0.5 <= waitingCaused(sc, d, s.size, v.refreshesRunning + 1)) continue;
         } else if (x <= 0) continue;
@@ -282,6 +330,8 @@ function rules(sc: Scenario, oracle: number): Policy[] {
     }),
     indexPolicy({ name: "I. requests first by loss rate, refreshes by harm", price: () => 0, refreshRank: harm, requestsFirst: true }),
     indexPolicy({ name: "J. all by slope", price: () => 0, refreshRank: (s, age) => (s.w * age) / s.size }),
+    indexPolicy({ name: "K. B, start test with the value that requests lose", price, refreshRank: netRate, keep: true, startTest: "value" }),
+    indexPolicy({ name: "L. K, and the requests that wait now", price, refreshRank: netRate, keep: true, startTest: "value+queue" }),
   ];
 }
 
@@ -571,6 +621,7 @@ function calendarScenario(slots: number, load: number, demand: number, aligned: 
 const args = process.argv.slice(2);
 const withPlanner = args.includes("--rollout");
 const withCalendar = args.includes("--calendar");
+const onlyStartTests = args.includes("--start-tests");
 const only = args.filter((a) => !a.startsWith("--"));
 
 const SCENARIOS: Scenario[] = [];
@@ -613,6 +664,12 @@ for (const sc of SCENARIOS) {
   const count = rules(sc, b.price).length;
   const makers: (() => Policy)[] = [];
   for (let k = 0; k < count; k++) makers.push(() => rules(sc, b.price)[k]);
+  if (onlyStartTests) {
+    // Rules B, E, F, K and L.
+    const keepRules = [1, 4, 5, 10, 11].map((k) => makers[k]);
+    makers.length = 0;
+    makers.push(...keepRules);
+  }
   if (withPlanner) {
     if (withCalendar) {
       // Keep rules S0, S0.25 and V0, and add a planner on S0.25 and on V0.
