@@ -178,7 +178,7 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
     start is a constant here, and the token bucket part is not tested.
 
 17. **The start test needs the keep test.** Without the keep test, the
-    start test does not help: rule P is better than rule A in 6 of
+    start test does not help: rule P is better than rule A in 7 of
     20 scenarios, by 1.2 points at most, and worse in 11, by up to 5
     points (`results-prices.md`). The candidate with the
     price and the start test (rule O) is worse than with the price
