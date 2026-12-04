@@ -168,6 +168,15 @@ function valueLostToWaiting(sc: Scenario, d: Demand, size: number, held: number)
   return cost;
 }
 
+/** As `waitingCaused`, but it counts only the waiting that the loss of one slot adds: the
+ * chance that the requests want more than the slots that remain. It cannot fall when
+ * refreshes hold more slots. */
+function waitingAdded(sc: Scenario, d: Demand, size: number, held: number): number {
+  const avail = Math.max(0, sc.slots - held);
+  const steady = d.costRate * (poissonExcess(d.load, avail) - poissonExcess(d.load, avail + 1)) * size;
+  return sc.slots - held <= 0 ? Math.max(steady, waitingCaused(sc, d, size, held)) : steady;
+}
+
 // ---------- rules ----------
 
 const netRate = (s: Source, age: number, P: number) => (s.w * age * age * 0.5 - P * s.size) / (age * s.size);
@@ -175,7 +184,11 @@ const netRate = (s: Source, age: number, P: number) => (s.w * age * age * 0.5 - 
 type IndexOptions = {
   name: string;
   /** The price of one slot for one time unit. A function, so that a policy can learn it. */
-  price: () => number;
+  price: (view: View) => number;
+  /** The request load for the start test. The default is the true load of the scenario. */
+  demand?: () => Demand;
+  /** The start test counts only the waiting that the loss of one slot adds. */
+  addedOnly?: boolean;
   refreshRank: (s: Source, age: number, P: number) => number;
   /** Requests always go before refreshes. */
   requestsFirst?: boolean;
@@ -201,7 +214,7 @@ function indexPolicy(o: IndexOptions): Policy {
   let cycles: number[] | undefined;
   function best(v: View, strict: boolean) {
     const sc = v.scenario;
-    const P = o.price();
+    const P = o.price(v);
     const ahead = 1 / sc.slots;
     let req = -1;
     let reqRank = -Infinity;
@@ -253,8 +266,9 @@ function indexPolicy(o: IndexOptions): Policy {
           }
           if (s.w * age * age * 0.5 <= caused) continue;
         } else if (o.startTest) {
-          d ??= demand(sc, o.startTest);
-          if (s.w * age * age * 0.5 <= waitingCaused(sc, d, s.size, v.refreshesRunning + 1)) continue;
+          const load = o.demand ? o.demand() : (d ??= demand(sc, o.startTest));
+          const caused = (o.addedOnly ? waitingAdded : waitingCaused)(sc, load, s.size, v.refreshesRunning + 1);
+          if (s.w * age * age * 0.5 <= caused) continue;
         } else if (x <= 0) continue;
       }
       [src, srcRank] = [i, x];
@@ -285,7 +299,8 @@ function indexPolicy(o: IndexOptions): Policy {
  * shares. A request is scored at its predicted delivery, by its mean loss over a wait
  * with an exponential length. A refresh is scored at its completion, by the slope of its
  * harm. The candidate has no price. `price` adds the one that its `delay_rate` accepts. */
-function candidatePolicy(name: string, price?: number): Policy {
+function candidatePolicy(name: string, price?: number, startTest = false): Policy {
+  let d: Demand | undefined;
   return {
     name,
     decide(v) {
@@ -313,12 +328,53 @@ function candidatePolicy(name: string, price?: number): Policy {
         if (v.ages[i] <= 0) continue;
         const s = sc.sources[i];
         const t = v.ages[i] + s.size;
-        const x = s.period !== undefined ? (s.w * t) / s.size : ((s.w * t) / 2 - (price ?? 0) * s.size / t) / s.size;
+        let x = s.period !== undefined ? (s.w * t) / s.size : ((s.w * t) / 2 - (price ?? 0) * s.size / t) / s.size;
+        if (startTest && s.period === undefined) {
+          // The start test replaces the check that the score is above zero.
+          d ??= demand(sc, "early");
+          const age = v.ages[i];
+          if (s.w * age * age * 0.5 <= waitingCaused(sc, d, s.size, v.refreshesRunning + 1)) continue;
+          x = Math.max(x, 1e-300);
+        }
         if (x > bestScore) [best, bestScore] = [{ kind: "refresh", source: i }, x];
       }
       return best;
     },
   };
+}
+
+/** Arrival rates that a policy estimates from the arrivals that it sees, with a window
+ * of the length `tau`. From them it computes the price of the relaxed problem and the
+ * request load for the start test. It knows the sources and the fields of each class. */
+function estimator(sc: Scenario, tau: number) {
+  const rates = sc.classes.map(() => 0);
+  let seen = 0;
+  let sinceSolve = Infinity;
+  let price = 0;
+  let load: Demand = { load: 0, rate: 0, costRate: 0 };
+  return {
+    observe(v: View, dt: number) {
+      const counts = sc.classes.map(() => 0);
+      for (const w of v.waiting) if (w.arrival > seen) counts[w.cls]++;
+      seen = v.now;
+      const decay = Math.exp(-dt / tau);
+      for (let i = 0; i < rates.length; i++) rates[i] = rates[i] * decay + counts[i] / tau;
+      sinceSolve += dt;
+      if (sinceSolve < 5) return;
+      sinceSolve = 0;
+      const estimate = { ...sc, classes: sc.classes.map((c, i) => ({ ...c, rate: rates[i] })) };
+      price = bound(estimate).price;
+      load = rates.some((x) => x > 0) ? demand(estimate, "early") : { load: 0, rate: 0, costRate: 0 };
+    },
+    price: () => price,
+    demand: () => load,
+  };
+}
+/** The Balance rule: the price is a fixed function of the fraction of the slots in use.
+ * `top` is the highest value of a request for each unit of room. */
+function balancePrice(sc: Scenario): (v: View) => number {
+  const top = Math.max(...sc.classes.map((c) => c.I / c.size));
+  return (v) => (top * Math.expm1((sc.slots - v.free) / sc.slots)) / (Math.E - 1);
 }
 
 function rules(sc: Scenario, oracle: number): Policy[] {
@@ -345,6 +401,7 @@ function rules(sc: Scenario, oracle: number): Policy[] {
       indexPolicy({ name: "I. requests first by loss rate, refreshes by harm", price: () => 0, refreshRank: harm, requestsFirst: true }),
       candidatePolicy("M. the combined scheduler"),
       candidatePolicy("N. M with the price in the rank of a refresh", oracle),
+    candidatePolicy("O. N with the start test", oracle, true),
     ];
   }
   return [
@@ -377,6 +434,20 @@ function rules(sc: Scenario, oracle: number): Policy[] {
     indexPolicy({ name: "L. K, and the requests that wait now", price, refreshRank: netRate, keep: true, startTest: "value+queue" }),
     candidatePolicy("M. the combined scheduler"),
     candidatePolicy("N. M with the price in the rank of a refresh", oracle),
+    candidatePolicy("O. N with the start test", oracle, true),
+    indexPolicy({ name: "P. A with the start test, no keep test", price, refreshRank: netRate, startTest: "early" }),
+    ...[100, 1000].flatMap((tau) => {
+      const a = estimator(sc, tau);
+      const b = estimator(sc, tau);
+      const common = { refreshRank: netRate, keep: true, startTest: "early" as const };
+      return [
+        indexPolicy({ ...common, name: `Q. E, price from estimated rates, window ${tau}`, price: a.price, observe: a.observe }),
+        indexPolicy({ ...common, name: `R. Q, and the start test from estimated rates, window ${tau}`, price: b.price, demand: b.demand, observe: b.observe }),
+      ];
+    }),
+    indexPolicy({ name: "S. B with the Balance price", price: balancePrice(sc), refreshRank: netRate, keep: true }),
+    indexPolicy({ name: "T. E with the Balance price", price: balancePrice(sc), refreshRank: netRate, keep: true, startTest: "early" }),
+    indexPolicy({ name: "U. E, start test with the added waiting only", price, refreshRank: netRate, keep: true, startTest: "early", addedOnly: true }),
   ];
 }
 
@@ -668,6 +739,8 @@ const withPlanner = args.includes("--rollout");
 const withCalendar = args.includes("--calendar");
 const onlyStartTests = args.includes("--start-tests");
 const onlyCandidate = args.includes("--candidate");
+const onlyPrices = args.includes("--prices");
+const onlyAdded = args.includes("--added");
 const only = args.filter((a) => !a.startsWith("--"));
 
 const SCENARIOS: Scenario[] = [];
@@ -716,9 +789,21 @@ for (const sc of SCENARIOS) {
     makers.length = 0;
     makers.push(...keepRules);
   }
+  if (onlyPrices) {
+    // Rules A, B, E, H, P, the two Q and R, S and T.
+    const keepRules = [0, 1, 4, 7, 15, 16, 17, 18, 19, 20, 21].map((k) => makers[k]);
+    makers.length = 0;
+    makers.push(...keepRules);
+  }
+  if (onlyAdded) {
+    // Rules B, E and U.
+    const keepRules = [1, 4, 22].map((k) => makers[k]);
+    makers.length = 0;
+    makers.push(...keepRules);
+  }
   if (onlyCandidate) {
-    // Renewal sources: rules A, B, E, I, J, M and N. With a schedule: S0, V0, I, M and N.
-    const keepRules = (withCalendar ? [1, 5, 9, 10, 11] : [0, 1, 4, 8, 9, 12, 13]).map((k) => makers[k]);
+    // Renewal sources: rules B, E, M, N and O. With a schedule: S0, V0, I, M, N and O.
+    const keepRules = (withCalendar ? [1, 5, 9, 10, 11, 12] : [1, 4, 12, 13, 14]).map((k) => makers[k]);
     makers.length = 0;
     makers.push(...keepRules);
   }
