@@ -1361,6 +1361,29 @@ later start.
   time. A pool that looks idle can still have few tokens, so refreshes
   that never pause cost more there.
 
+The rule that sets the price is open. The ideal model must state it.
+Candidates, all from memory and none checked against a source:
+
+- **A direct estimate.** Take one free slot and a unit that would hold
+  it for a time `s`. Valuable work arrives at a rate `λ` and loses `c`
+  for each moment that it waits. Work that arrives while the slot is
+  held waits about `s ÷ 2`. So the expected loss is about
+  `λ × c × s² ÷ 2`, times the chance that no other room is free. The
+  unit starts when its gain is above that. This is our own estimate. It
+  shows the form: the price grows with the square of the call time.
+- **The index of the best work that waits.** When work waits, the price
+  of room is the index of the best unit that did not get room. This is
+  the price in the Whittle index method.
+- **A reserve for each class, by the room that is left.** Trunk
+  reservation: a class takes room only when more than its reserve is
+  free. For a bucket, the reserve is in tokens. The reserves come from
+  the arrival rates and the values.
+- **A bid price.** Revenue management accepts a request when its value
+  is above the marginal value of the capacity that it uses.
+- **Feedback.** Raise the price when valuable work waited for room.
+  Lower it when room stayed unused. This needs no model of arrivals, and
+  DAGOR's threshold moves in this way.
+
 #### What the literature says about these questions
 
 A second review looked at scheduling with time-value functions. The
