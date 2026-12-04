@@ -450,6 +450,16 @@ Later options, not in the sketch:
   how many items one failure affects.
 - After a failed batch is split and retried, mark the item that failed
   alone, and send it alone from then on.
+- A vendor limit on the total size of a call, apart from the item count.
+  Example: at most 500 records in one call, where one item can hold many
+  records. Two optional settings on the operation would state it:
+  `unitsOf(input)` gives the size of an item in the vendor's unit, and
+  `maxBatchUnits` is the most units that the vendor accepts in one call.
+  The check is on the plain sum of the units. This measure is apart from
+  `weightOf`, because a weight estimates time and the vendor's limit is
+  in records or bytes. An item that alone exceeds `maxBatchUnits` cannot
+  go alone, because the vendor rejects the call. `submit` must refuse
+  it, or the caller must split it first.
 
 ### Pools where the cost is for each item
 
