@@ -1362,27 +1362,162 @@ later start.
   that never pause cost more there.
 
 The rule that sets the price is open. The ideal model must state it.
-Candidates, all from memory and none checked against a source:
 
-- **A direct estimate.** Take one free slot and a unit that would hold
-  it for a time `s`. Valuable work arrives at a rate `λ` and loses `c`
-  for each moment that it waits. Work that arrives while the slot is
-  held waits about `s ÷ 2`. So the expected loss is about
-  `λ × c × s² ÷ 2`, times the chance that no other room is free. The
-  unit starts when its gain is above that. This is our own estimate. It
-  shows the form: the price grows with the square of the call time.
-- **The index of the best work that waits.** When work waits, the price
-  of room is the index of the best unit that did not get room. This is
-  the price in the Whittle index method.
-- **A reserve for each class, by the room that is left.** Trunk
-  reservation: a class takes room only when more than its reserve is
-  free. For a bucket, the reserve is in tokens. The reserves come from
-  the arrival rates and the values.
-- **A bid price.** Revenue management accepts a request when its value
-  is above the marginal value of the capacity that it uses.
-- **Feedback.** Raise the price when valuable work waited for room.
-  Lower it when room stayed unused. This needs no model of arrivals, and
-  DAGOR's threshold moves in this way.
+##### The test has two sides
+
+A start is a choice between two losses.
+
+- **The loss that the start avoids.** The present unit loses value for
+  each moment that it is held back. For a time `τ` that is about its own
+  cost rate times `τ`. If the unit expires in that time, the loss is all
+  of its remaining value.
+- **The loss that the start causes.** The unit holds room. Work that
+  arrives in that time waits longer or is lost. This is the price.
+
+The unit starts when the first loss is more than the second. An earlier
+version of this section stated only the second loss.
+
+One more point follows, and it is our own. A unit that is held back
+still runs later, and it holds the same room then. So to hold a unit
+back helps only when the price will be lower later, or when the unit is
+allowed to expire. A price that does not change with time gives no
+reason to delay work that must run.
+
+##### What three reviews found
+
+Three reviews looked at this rule: admission control with trunk
+reservation, bid prices in revenue management, and learned prices in
+online allocation. Most classical papers were not reachable. The
+reviews read later papers that restate them. Each source was read in a
+first pass and not checked a second time. A line that says "inference"
+has no source.
+
+**The price is a known quantity.**
+
+- In a system that refuses work, the best rule accepts a class when its
+  reward is at least `h(n) − h(n − 1)`. `h(n)` is the long-run value of
+  a state with `n` free slots. Revenue management calls the same
+  difference the bid price: the value that is lost with one unit of
+  capacity less.
+- The price falls when free room rises. In one small model of our own
+  (10 slots, half loaded with valuable work) it fell by about half for
+  each extra free slot.
+- Littlewood's rule gives the simplest form: price = value of the work
+  that would be displaced × the chance that it is displaced.
+
+**The price has two regimes.** This split is an inference from the
+sources, and we think it is correct.
+
+- **Work that is lost when it cannot start.** A unit that holds a slot
+  for a time `s` displaces about `λ × s` arrivals. The price is linear
+  in `s`.
+- **Work that waits.** For one server with first-come-first-served
+  order, the mean cost that a unit of length `s` causes to later
+  arrivals is `λ × c × s × (v + s ÷ 2) ÷ (1 − ρ)` (Haviv and Ritov,
+  through Jacobovic and Mandjes). `λ` is the arrival rate, `c` is the
+  cost of waiting for each moment, `v` is the work that already waits,
+  and `ρ` is the load. With nothing queued and a low load this is
+  `λ × c × s² ÷ 2`, which was our first estimate. That estimate lacked
+  two parts:
+  - the factor `1 ÷ (1 − ρ)`, because each delayed unit delays later
+    units;
+  - the term in `v`, which is the larger term at high load.
+- **Work that waits and then expires** after a patience `d`: the price
+  is quadratic for `s` below `d` and close to linear above.
+- No formula for many slots was found. The form above applies to the
+  last free slot. With more free slots the price is smaller, by about
+  the geometric factor above.
+
+**The best-supported simple rule has two parts.**
+
+- **A cut-off by gain for each unit of slot-time.** A fluid model with
+  mean rates only gives the order of the classes and the class at the
+  margin (Levi and Radovanović; Key). When the offered load is below the
+  capacity, the price is zero. Alone, this rule earns at least half of
+  the optimum in the worst case.
+- **A small reserve of free slots that only higher classes can use.**
+  This is trunk reservation. It is exactly optimal for one resource with
+  equal exponential call times, and asymptotically optimal more widely.
+  - The reserve is small. It grows with the logarithm of the ratio of
+    the values, and it grows fast when the load of the valuable work
+    nears the capacity. It does not grow with the number of slots at a
+    fixed load for each slot.
+  - A rule with no state, such as a fixed share, loses in proportion to
+    `√c` for `c` slots. One reserve threshold lowers this to about
+    `(log c)²` (Balseiro, Ma and Zhang).
+  - The reserve is robust to errors in the arrival rates, because it
+    reads the live count of free slots. A fixed quota for each class is
+    not robust (Zachary and Ziedins).
+  - In our own small model the value curve is flat near the best
+    reserve, and the first one to three reserved slots give most of the
+    gain. Too small a reserve costs more than too large a reserve when
+    the load is high.
+- **With many slots and short calls a reserve has little value,**
+  because a slot becomes free very often (Atar). With few slots or long
+  calls the reserve and the quadratic price matter.
+- **If the valuable work alone is near the capacity,** no rule is close
+  to the fluid bound. The answer is to start no low work.
+
+**A bucket.** No source treats reserves by the level of a token bucket.
+The nearest model is inventory rationing: a class takes stock only when
+the stock is above its level, and the levels are ordered by value (Ha
+1997, through a later paper). An inference for the level of a class: the
+amount of valuable demand that can arrive in the time that the bucket
+needs to regain the tokens, at the quantile `1 − v_class ÷ v_high`.
+
+**A learned price.**
+
+- The standard loop is one line:
+  `price ← max(0, price + step × (room used − room target))` (Li, Sun
+  and Ye; Balseiro, Lu and Mirrokni). For steady arrivals its total
+  loss against the best fixed price grows only as `√T` over `T` steps.
+- These results assume a budget that can move across time. Slots and a
+  shallow bucket cannot bank room. No learned-price result was found
+  for slots that return, with unknown arrivals.
+- For such slots a second form exists: a price that is a fixed function
+  of the present free room, exponential in the use (the "Balance" rule).
+  It needs no learning and cannot lag.
+- A queue is a valid price, but only when the system holds a backlog in
+  proportion to the price (Huang and Neely). That backlog is delay, and
+  delay destroys value in our model. A counter gives the same price
+  with no work that waits.
+- One slow loop does not follow a cycle of day and night. A price from
+  the day before did badly on real data in one paper. The supported
+  pattern is a target for each time of day from history, with a fast
+  loop as a correction.
+- Do not solve again for a pure price often and then trust it. In the
+  revenue literature that gives no gain in order and can be worse. The
+  rule must read the state directly.
+
+**What we take from this for the ideal model.** None of this is decided.
+
+- State the price as the loss that a start causes, in the two regimes
+  above, with the factor for load and the term for queued work.
+- Compute what can be computed: we see the queue, so the order of
+  waiting work by gain for each unit of room needs no feedback. Learn
+  only the part that depends on work that has not arrived. This is an
+  inference from DAGOR, which reads its level from a histogram.
+- The simple scheduler to measure against the ideal is then a reserve
+  for each class on the live free count, and levels by tokens for a
+  bucket. A feedback loop can tune the reserves.
+- A short view of the valuable work that comes next has a high value
+  (Bray). Scheduled work is known ahead, so the scheduler has such a
+  view for part of its load.
+
+**Gaps.** No source covers our exact case: one kind of work that pays
+for each moment of waiting, a second kind with a gain that rises with
+age, and calls that cannot be stopped. The literature treats refused
+work as lost at a fixed value, so it does not state the first side of
+the test. No source gives the size of the loss for a fixed reserve
+under a daily cycle. Failure modes of feedback to design against:
+oscillation when a second step comes before the first shows, a limit
+that stays low with no probe, starvation of low classes under one
+threshold, and retries that add load while the loop sheds.
+
+Not read in the original: Miller, Key, Kelly, Hunt and Laws, Ha, Topkis,
+Gurvich, Armony and Mandelbaum, Talluri and van Ryzin, Levi and
+Radovanović, Mendelson and Whang, Naor, Devanur and Hayes, Balseiro and
+Gur.
 
 #### What the literature says about these questions
 
