@@ -247,12 +247,35 @@ Write each variant as a score function with the signature of
 | C3 | One blend fraction for a decision: `refill ÷ (mean size of the ready jobs ÷ slots)`, limited to 0 to 1 |
 | C4 | One blend fraction from the state: 1 when the bucket has fewer tokens than free slots, and 0 in the other case |
 | C5 | The better of C1 and C2, with the better of C3 and C4 |
+| C6 | One path for both resources, with no blend. See below |
 | S | The slot bid alone (`policies/index.py`) |
 | T | The token bid alone (`policies/queue_bid.py`) |
 
 - C3 and C4 need a value for the decision. Add it to `Context`:
   `blend: float | None = None`. The harness computes it once for each
   decision. `None` keeps the present fraction for each job.
+- **C6** is one formula for every job and every value of `refill`:
+
+  ```
+  score = loss over the horizon ÷ cost
+  cost = max(size ÷ slots, refill)
+  horizon = max(size, ctx.wait, ctx.queued_work)
+  ```
+
+  - `cost` is the time for which the job blocks the next start, on the
+    slower resource. It is the cost that `renewal_value.py` and
+    `queue_bid.py` use now.
+  - Request: the loss is `_request_rate(j, age, horizon) × horizon`,
+    with the age at the predicted delivery, as in `combined.score`.
+  - Refresh, `D = 0` and `D > 0`: the loss is
+    `delay_rate(j, age + size) × horizon`. Both kinds use this one
+    form, so the score has no change of scale at `D = 0`.
+  - Do not call `policies/index.py` and do not compute a fraction.
+  - Also run **C6p**, in which the cost is a sum with two prices:
+    `cost = P × size + Q`. `P` is the price of one slot for one
+    millisecond and `Q` is the price of one start. Take both from the
+    lower bound of Step 4. C6 is the case in which only one resource is
+    short.
 - S and T are the controls. If the blend is of use, C0 beats both S
   and T in the scenarios in which both resources bind.
 - Give every variant the same price, or no price. Do not mix.
@@ -287,14 +310,17 @@ so where it applies.
 
 - The numbers of Step 1.
 - One table for each scenario: cost, percent above the reference, and
-  the spread of the seeds, for C0 to C5, S and T.
+  the spread of the seeds, for C0 to C6, C6p, S and T.
 - An answer to each question, with the scenarios that support it:
   1. Does the blend (C0) beat S and T where both resources bind?
   2. Does the scale change at `D = 0` cost anything? Compare C0 with
      C1 and C2 in the case with half of the sources at `D = 0.01 × C`.
   3. Does one fraction for a decision (C3 or C4) beat the fraction for
      each job (C0) with mixed sizes?
-  4. Which variant do you recommend, and what does it cost against the
+  4. Does one path (C6) match or beat the best blend? If it does, the
+     two paths and the blend are not necessary. Does the sum with two
+     prices (C6p) beat the `max` where both resources bind?
+  5. Which variant do you recommend, and what does it cost against the
      reference?
 - What the simulation does not model.
 
