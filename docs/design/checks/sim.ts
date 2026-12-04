@@ -280,6 +280,47 @@ function indexPolicy(o: IndexOptions): Policy {
   };
 }
 
+/** The "combined scheduler" candidate, for a pool of slots with no token bucket. In that
+ * case its score is the score of its `policies/index.py` times a factor that all work
+ * shares. A request is scored at its predicted delivery, by its mean loss over a wait
+ * with an exponential length. A refresh is scored at its completion, by the slope of its
+ * harm. The candidate has no price. `price` adds the one that its `delay_rate` accepts. */
+function candidatePolicy(name: string, price?: number): Policy {
+  return {
+    name,
+    decide(v) {
+      const sc = v.scenario;
+      let rate = 0;
+      let load = 0;
+      for (const c of sc.classes) [rate, load] = [rate + c.rate, load + c.rate * c.size];
+      const typical = load / rate / sc.slots;
+      let best: Action = null;
+      let bestScore = 0;
+      for (let i = 0; i < v.waiting.length; i++) {
+        const w = v.waiting[i];
+        const c = sc.classes[w.cls];
+        const age = v.now + w.size - w.arrival;
+        if (age >= c.E) continue;
+        const wait = Math.max(w.size, typical);
+        const toExpiry = c.E - age;
+        const toDue = Math.max(0, c.D - age);
+        const early = c.r * -Math.expm1(-toDue / wait);
+        const late = Math.exp(-toDue / wait) * -Math.expm1(-(toExpiry - toDue) / wait);
+        const x = Math.max(1e-300, (c.I * (early + late)) / (c.E - c.D + c.r * c.D) / w.size);
+        if (x > bestScore) [best, bestScore] = [{ kind: "request", index: i }, x];
+      }
+      for (let i = 0; i < sc.sources.length; i++) {
+        if (v.ages[i] <= 0) continue;
+        const s = sc.sources[i];
+        const t = v.ages[i] + s.size;
+        const x = s.period !== undefined ? (s.w * t) / s.size : ((s.w * t) / 2 - (price ?? 0) * s.size / t) / s.size;
+        if (x > bestScore) [best, bestScore] = [{ kind: "refresh", source: i }, x];
+      }
+      return best;
+    },
+  };
+}
+
 function rules(sc: Scenario, oracle: number): Policy[] {
   const harm = (s: Source, age: number) => (s.w * age * age) / (2 * s.size);
   // A price that the policy learns. It rises while more units are worth their room than
@@ -302,6 +343,8 @@ function rules(sc: Scenario, oracle: number): Policy[] {
       indexPolicy({ ...common, name: "V1. V0 and the keep test at 1 x the price", calendar: "cycle", keepScale: 1 }),
       indexPolicy({ ...common, name: "W. V0 with the start test", calendar: "cycle", keepScale: 0, calendarStartTest: true }),
       indexPolicy({ name: "I. requests first by loss rate, refreshes by harm", price: () => 0, refreshRank: harm, requestsFirst: true }),
+      candidatePolicy("M. the combined scheduler"),
+      candidatePolicy("N. M with the price in the rank of a refresh", oracle),
     ];
   }
   return [
@@ -332,6 +375,8 @@ function rules(sc: Scenario, oracle: number): Policy[] {
     indexPolicy({ name: "J. all by slope", price: () => 0, refreshRank: (s, age) => (s.w * age) / s.size }),
     indexPolicy({ name: "K. B, start test with the value that requests lose", price, refreshRank: netRate, keep: true, startTest: "value" }),
     indexPolicy({ name: "L. K, and the requests that wait now", price, refreshRank: netRate, keep: true, startTest: "value+queue" }),
+    candidatePolicy("M. the combined scheduler"),
+    candidatePolicy("N. M with the price in the rank of a refresh", oracle),
   ];
 }
 
@@ -622,6 +667,7 @@ const args = process.argv.slice(2);
 const withPlanner = args.includes("--rollout");
 const withCalendar = args.includes("--calendar");
 const onlyStartTests = args.includes("--start-tests");
+const onlyCandidate = args.includes("--candidate");
 const only = args.filter((a) => !a.startsWith("--"));
 
 const SCENARIOS: Scenario[] = [];
@@ -667,6 +713,12 @@ for (const sc of SCENARIOS) {
   if (onlyStartTests) {
     // Rules B, E, F, K and L.
     const keepRules = [1, 4, 5, 10, 11].map((k) => makers[k]);
+    makers.length = 0;
+    makers.push(...keepRules);
+  }
+  if (onlyCandidate) {
+    // Renewal sources: rules A, B, E, I, J, M and N. With a schedule: S0, V0, I, M and N.
+    const keepRules = (withCalendar ? [1, 5, 9, 10, 11] : [0, 1, 4, 8, 9, 12, 13]).map((k) => makers[k]);
     makers.length = 0;
     makers.push(...keepRules);
   }

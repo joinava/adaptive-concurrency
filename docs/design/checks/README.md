@@ -13,6 +13,7 @@ Each script prints the tables in its `results-*.md` file.
 | `sim.ts --rollout` | Simulation, with a planner | The cases with 2 slots | `node --experimental-strip-types sim.ts --rollout > results-planner.md` |
 
 | `sim.ts --start-tests` | Simulation, with a lower bound | The forms of the start test | `node --experimental-strip-types sim.ts --start-tests > results-start-test.md` |
+| `sim.ts --candidate` | Simulation, with a lower bound | The "combined scheduler" candidate against the rules | `node --experimental-strip-types sim.ts --candidate > results-candidate.md` |
 | `sim.ts --calendar` | Simulation, with a lower bound | Sources that publish on a schedule, 2 to 32 slots | `node --experimental-strip-types sim.ts --calendar > results-calendar.md` |
 | `sim.ts --calendar --rollout` | Simulation, with a planner | The schedule cases with 2 slots | `node --experimental-strip-types sim.ts --calendar --rollout "2 slots" > results-calendar-planner.md` |
 
@@ -160,6 +161,19 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
     scenarios gains up to 25% in the light scenarios and nothing clear
     in the others, and its runs are short and differ much between
     seeds. So the distance from the best policy is not known here.
+
+16. **The "combined scheduler" candidate, as a score alone, is 44% to
+    100% above the bound for sources with `D = 0`.** Rule M is a port
+    of its score for a pool of slots (`results-candidate.md`). The
+    candidate has no price, so every source with `D = 0` is always
+    worth a start, and refreshes fill the pool. Rule N passes the price
+    that its `delay_rate` accepts: 5% to 12% above the bound for 8 and
+    32 slots with far expiries and 4 sources for each slot, against 1%
+    to 6% for rule E. N is 22% to 33% above with short expiries or many
+    sources, where the keep test matters. For sources on a schedule
+    (`results-candidate-calendar.md`), M is close to the cost rate with
+    no skip (S0). The port covers the score only: the time to the next
+    start is a constant here, and the token bucket part is not tested.
 
 ## Limits
 
