@@ -1076,7 +1076,7 @@ Limits of the frame:
 - The ideal model needs no floor. Headroom is inside the model: see
   "The price of room".
   - Kept work cannot starve. The loss of a refresh grows with its
-    staleness, and faster after the hinge. At some delay its loss for
+    staleness, and faster with each moment. At some delay its loss for
     each unit of room is above that of any request, and it runs.
   - The condition: every kept unit has a loss that grows. See the first
     limit.
@@ -1174,16 +1174,13 @@ until `D`, with `0 ≤ f < D ÷ E`:
 | `D` to `E` | `I × (1 − f) × (E − t) ÷ (E − D)` |
 | after `E` | 0. Drop the unit. |
 
-A refresh, with a due time `D`, a hinge time `H`, a harm `K` that it
-reaches at the time `C` ("critical at"), and an early harm `g`. `g` is
-the fraction of `K` that the refresh reaches at `H`. The order is
-`D ≤ H < C`, and `0 ≤ g < (H − D) ÷ (C − D)`:
+A refresh, with a due time `D`, and a harm `K` that it reaches at the
+time `C` ("critical at"), with `D < C`:
 
 | Range of `t` | Value |
 | --- | --- |
 | 0 to `D` | 0 |
-| `D` to `H` | `−K × g × (t − D) ÷ (H − D)` |
-| after `H` | `−K × (g + (1 − g) × (t − H) ÷ (C − H))` |
+| after `D` | `−K × ((t − D) ÷ (C − D))²` |
 
 Notes:
 
@@ -1192,19 +1189,27 @@ Notes:
   stale data has done. The same formulas with a plus sign give the loss.
 - **Before `D`, a refresh gains nothing.** `D` is the earliest useful
   start. A refresh does not run before it only because room is idle.
-- `C` is not a point where the shape changes. It only sets the second
-  slope. The shape changes at `D` and at `H`.
+- **The square comes from the frame of Kadota.** In that frame, stale
+  data costs an amount for each moment, in proportion to its age. The
+  harm up to a time is the sum of that cost, so it grows with the square
+  of the age. The age counts from `D`, because no newer data exists
+  before `D`. The chance that a refresh fails is not in the function.
+- `C` is not a point where the shape changes. It only sets the scale:
+  at `C` the harm is `K`. At half of the time from `D` to `C`, the harm
+  is a quarter of `K`.
+- An earlier form used two straight lines with a hinge between `D` and
+  `C`. The curve replaces it and needs two values less.
 - `K` is an amount, as `I` is. So a request and a refresh compare with
   no conversion: at `C`, the refresh has done as much harm as the loss
   of one request of importance `K`. An earlier candidate gave the same
   link in another form: a refresh at level `L` loses the value of one
   unit of level `L` for each tolerance that it waits.
-- **`f` and `g` are fractions.** `f = 0.1` means "a start at the due
-  time is worth 90% of a start at once".
-- **The upper bounds keep the second line at least as steep as the
-  first.** At `f = D ÷ E` the value of a request is one straight line
-  from `I` to 0 at `E`, and the due time means nothing. A value above a
-  bound is clamped to the bound.
+- **`f` is a fraction.** `f = 0.1` means "a start at the due time is
+  worth 90% of a start at once".
+- **The upper bound of `f` keeps the second line at least as steep as
+  the first.** At `f = D ÷ E` the value of a request is one straight
+  line from `I` to 0 at `E`, and the due time means nothing. A value
+  above the bound is clamped to the bound.
 - **A caller can give the rate ratio `r` in place of `f`.** `r` is the
   rate of loss before the due time, divided by the rate after it, with
   `0 ≤ r ≤ 1`. Then `f = r × D ÷ (E − D + r × D)`. Every `r` in that
@@ -1212,31 +1217,38 @@ Notes:
   default is `r = 0.2`: before the due time, a request loses value at
   20% of the rate after it. When `D = E` no rate exists after the due
   time, and the caller gives `f`.
-- **The defaults for a refresh are `H = D` and `g = 0`.** The refresh
-  then has one rate: no harm until `D`, then a straight line that
-  reaches `K` at `C`. With `D = 0` this is a source that changes at any
-  time. A caller that wants two rates gives both `H` and `g`. `H` is
-  clamped to the range from `D` to `C`, and `g` to its bound.
 - **`I` and `K` are common factors.** They scale the function and do not
   change its shape. So the order of two requests with equal `I` does not
   depend on `I`. See "Which work runs first".
-- The cost rates are constants. For a request: `I × f ÷ D`, then
-  `I × (1 − f) ÷ (E − D)`. For a refresh: zero, then
-  `K × g ÷ (H − D)`, then `K × (1 − g) ÷ (C − H)`. A refresh with these
-  rates says "data older than `H` costs more for each moment". A cost
-  rate that grows with age, as in the Kadota rule, needs a curve.
+- The cost rates of a request are constants: `I × f ÷ D`, then
+  `I × (1 − f) ÷ (E − D)`. The cost rate of a refresh is zero until
+  `D`, and then it grows with the age:
+  `2 × K × (t − D) ÷ (C − D)²`.
+- **A refresh may need a rank by its harm, not by its cost rate.** This
+  point is our own, and no source was read again for it. A refresh
+  differs from a request: its start sets the age back to zero, and the
+  need returns. Take a price `P` for each refresh, and a source that is
+  refreshed every `T`. The mean cost is the mean harm rate plus
+  `P ÷ T`. It is lowest when the harm at `T` equals `P`. So the rule is
+  "refresh when the harm exceeds the price of room", and the most
+  harmed source goes first. That agrees with the Kadota rule, which
+  ranks by the square of the age. It does not agree with "Run first" in
+  "A frame: value as a function of start time", which ranks by the
+  slope.
 - `D` depends on the source of the data.
   - **The source publishes on a schedule.** A refresh before the next
     publication gains nothing. `D` is the time of that publication.
-  - **The source changes at any time.** `D = 0` is a fair model, with
-    the default single rate or with a small `g > 0` before a hinge. A pool with no other demand then refreshes without
-    pause, which is acceptable, subject to "The price of room".
-- A request has four values and a refresh has five. The defaults leave
-  three for each: an amount, a first time and an end time. The fields of
-  the proposal give them: the level for `I` or `K`, the due time `D`,
-  and `E` or `C`.
-- The ideal model is a reference for measurement. So values that are
-  hard for a caller to set, such as `H` and `g`, are acceptable in it.
+  - **The source changes at any time.** `D = 0` is a fair model. A pool
+    with no other demand then refreshes without pause, which is
+    acceptable, subject to "The price of room".
+- A request has four values and a refresh has three. The default for
+  `r` leaves three for each: an amount, a first time and an end time.
+  The fields of the proposal give them: the level for `I` or `K`, the
+  due time `D`, and `E` or `C`.
+- The ideal model is a reference for measurement. It already limits the
+  value to a few shapes, and any function of the start time is possible
+  in principle. Values that are hard for a caller to set are acceptable
+  in it.
 
 #### Expiry becomes part of the priority
 
@@ -1653,12 +1665,11 @@ divides by size.
 3. **The rule that sets the price of room,** for slots and for a bucket,
    under a daily cycle. No source covers our exact case. See "The price
    of room".
-4. **Whether the defaults of the shapes are right:** `r = 0.2` for a
-   request, and one rate for a refresh. See "The two shapes of the
-   ideal model, as formulas".
-5. **Straight lines or a curve for a refresh.** A cost rate that grows
-   with age, as in "A goal: rank refreshes by weighted staleness", needs
-   a curve.
+4. **Whether the default `r = 0.2` of a request is right.** See "The
+   two shapes of the ideal model, as formulas".
+5. **Whether a refresh is ranked by its harm or by its cost rate.** The
+   square shape and the price of room point to the harm. See "The two
+   shapes of the ideal model, as formulas".
 6. **Levels in the simpler scheduler.** How many levels, whether the
    level moves in steps, and how much the scheduler loses against
    amounts. Also: whether the simpler scheduler needs a guarantee
