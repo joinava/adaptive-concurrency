@@ -1164,24 +1164,26 @@ This states the ideal model in one frame: the value of a unit as a
 function of its start time. `t` is the time since the reference time.
 Importance is an amount here, which only the ideal model needs.
 
-A request, with importance `I`, due time `D`, expiry `E` and a slope `m`
-before the due time (`m × D < I`):
+A request, with importance `I`, due time `D`, expiry `E` and an early
+loss `f`. `f` is the fraction of `I` that the request loses if it waits
+until `D`, with `0 ≤ f < D ÷ E`:
 
 | Range of `t` | Value |
 | --- | --- |
-| 0 to `D` | `I − m × t` |
-| `D` to `E` | `(E − t) × (I − m × D) ÷ (E − D)` |
+| 0 to `D` | `I × (1 − f × t ÷ D)` |
+| `D` to `E` | `I × (1 − f) × (E − t) ÷ (E − D)` |
 | after `E` | 0. Drop the unit. |
 
-A refresh, with a due time `D`, a hinge time `H`, a slope `m` from the
-due time to the hinge, and a harm `K` that it reaches at the time `C`
-("critical at"). The order is `D ≤ H < C`, and `m × (C − D) < K`:
+A refresh, with a due time `D`, a hinge time `H`, a harm `K` that it
+reaches at the time `C` ("critical at"), and an early harm `g`. `g` is
+the fraction of `K` that the refresh reaches at `H`. The order is
+`D ≤ H < C`, and `0 ≤ g < (H − D) ÷ (C − D)`:
 
 | Range of `t` | Value |
 | --- | --- |
 | 0 to `D` | 0 |
-| `D` to `H` | `−m × (t − D)` |
-| after `H` | `−m × (t − D) − n × (t − H)`, with `n = (K − m × (C − D)) ÷ (C − H)` |
+| `D` to `H` | `−K × g × (t − D) ÷ (H − D)` |
+| after `H` | `−K × (g + (1 − g) × (t − H) ÷ (C − H))` |
 
 Notes:
 
@@ -1197,20 +1199,34 @@ Notes:
   of one request of importance `K`. An earlier candidate gave the same
   link in another form: a refresh at level `L` loses the value of one
   unit of level `L` for each tolerance that it waits.
-- The cost rates are constants. For a request: `m`, then a steeper rate.
-  For a refresh: zero, then `m`, then `m + n`. A refresh with these
+- **`f` and `g` are fractions, so a default is possible and a caller can
+  override it.** `f = 0.1` means "a start at the due time is worth 90%
+  of a start at once". The value of the default is open.
+- **The upper bounds keep the second line steeper than the first.** At
+  `f = D ÷ E` the value of a request is one straight line from `I` to 0
+  at `E`, and the due time means nothing. A default that is a fraction
+  of the bound is valid for every unit: for example `f = 0.5 × D ÷ E`.
+- **`I` and `K` are common factors.** They scale the function and do not
+  change its shape. So the order of two requests with equal `I` does not
+  depend on `I`. See "Which work runs first".
+- The cost rates are constants. For a request: `I × f ÷ D`, then
+  `I × (1 − f) ÷ (E − D)`. For a refresh: zero, then
+  `K × g ÷ (H − D)`, then `K × (1 − g) ÷ (C − H)`. A refresh with these
   rates says "data older than `H` costs more for each moment". A cost
   rate that grows with age, as in the Kadota rule, needs a curve.
-- `D` and `m` depend on the source of the data.
+- `D` and `g` depend on the source of the data.
   - **The source publishes on a schedule.** A refresh before the next
     publication gains nothing. `D` is the time of that publication.
-  - **The source changes at any time.** `D = 0` and a small `m > 0` is a
+  - **The source changes at any time.** `D = 0` and a small `g > 0` is a
     fair model. A pool with no other demand then refreshes without
     pause, which is acceptable, subject to "The price of room".
-- A request has four values and a refresh has five. A convention for `m`
-  leaves three for a request: an amount, a first time and an end time.
-  It leaves four for a refresh: `K`, `D`, `H` and `C`. The fields of the
-  proposal give `D`, `C` and the level for `K`. They do not give `H`.
+- A request has four values and a refresh has five. Defaults for `f` and
+  `g` leave three for a request: an amount, a first time and an end
+  time. They leave four for a refresh: `K`, `D`, `H` and `C`. The fields
+  of the proposal give `D`, `C` and the level for `K`. They do not give
+  `H`.
+- With `g = 0`, a refresh does no harm until `H`, and `D` only says when
+  a start is allowed.
 
 #### Expiry becomes part of the priority
 
@@ -1259,10 +1275,9 @@ a first-pass reading, except where a line says "from memory".
   - **The lower layer orders the work inside one importance level.** The
     index with lookahead applies there, in both treatments below. Inside
     a level the quantities are numbers: the due time, the expiry, the
-    slope and the size. If the level sets the importance `I`, and the
-    slope `m` is in proportion to `I`, then `I` is a common factor of
-    all requests of the level. Their order then needs no amount of
-    value.
+    early loss `f` and the size. The level sets the importance `I`, and
+    `I` is a common factor of all requests of the level. So their order
+    needs no amount of value.
   - One gap stays in the lower layer. A level can hold requests and
     refreshes. Their comparison needs the ratio of `I` to the harm `K`
     of a refresh. The level must set both.
@@ -1628,9 +1643,9 @@ divides by size.
 3. **The rule that sets the price of room,** for slots and for a bucket,
    under a daily cycle. No source covers our exact case. See "The price
    of room".
-4. **The convention for the slope `m`,** and where the hinge `H` of a
-   refresh comes from. See "The two shapes of the ideal model, as
-   formulas".
+4. **The default values of the early loss `f` and the early harm `g`,**
+   and where the hinge `H` of a refresh comes from. See "The two shapes
+   of the ideal model, as formulas".
 5. **Straight lines or a curve for a refresh.** A cost rate that grows
    with age, as in "A goal: rank refreshes by weighted staleness", needs
    a curve.
