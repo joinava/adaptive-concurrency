@@ -1025,38 +1025,209 @@ We have not read that source.
 | Field | Part of the function |
 | --- | --- |
 | Importance | The height |
-| Due time | The point where the value starts to fall |
-| Tolerance | The time scale of the fall |
+| Due time | The point where the fall becomes steep |
+| Tolerance | The time scale of the fall before the due time |
 | Expiry | The point where the value reaches zero |
 
 The proxies stay as the interface, because callers cannot state or agree
 on functions. The function is the model that the proxies must agree
-with. It separates two questions:
+with.
 
-- **Keep** asks whether any value remains.
+**Value and loss are one model.** The loss at a time is the first value
+minus the value at that time. The cost rate is the slope of the loss.
+The largest total value and the smallest total loss are the same goal.
+
+- The loss of a unit never decreases as the unit waits.
+- **Work with a bounded loss.** A request can lose no more than its
+  value. The scheduler drops the unit when the loss reaches that bound.
+  Value 0 means "nothing more to lose: drop".
+- **Work with an unbounded loss.** A refresh loses more for each moment
+  that its data stays stale. The scheduler never drops the need. Value 0
+  means "no loss yet", and the unit stays.
+- So a later start is never better, for either kind. A scheduler gets no
+  gain when it runs a refresh as late as possible. What rises for a
+  refresh is the cost rate, not the value.
+
+The literature agrees with this form. All of these findings come from a
+first-pass reading:
+
+- A time-value function is a reward at completion, and by convention it
+  does not rise after its critical time. Most algorithms accept only
+  step or non-increasing shapes (Ravindran, Jensen and others). A
+  function also has a termination time, at which the scheduler aborts
+  the work. One algorithm, GUS, accepts any shape. It ranks by utility
+  divided by remaining time, so it would run rising work late.
+- Rising urgency is modelled as a cost of delay. The system pays a cost
+  while the work waits, and the goal is the smallest total cost. A late
+  start can never reduce it.
+
+**The frame separates two tests.**
+
+- **Keep** asks whether the value of the unit at its expected start is
+  worth the room.
 - **Run first** asks how much value is lost by waiting, for each unit of
   room. That is the slope, not the height.
+
+A rule by cost rate alone is not enough, because it ignores what a start
+costs. The cost rules of the literature assume that every job is served
+in the end, so only the order matters. A request can expire, and expired
+work uses no room. The order then changes how much room is used.
+
+An example. Job A is worth 1000 now and 800 at the next free start. Job
+B is worth 200 now and 0 at the next free start. Both lose 200, so a
+rule by cost rate is indifferent. Both orders also give 1000 from the
+two jobs. But "A first" uses one start, because B expires, and "B first"
+uses two. Room is scarce, so the spare start has value, and "A first" is
+better.
+
+So the ideal model keeps a unit only if its value at its expected start
+is worth the room, and it orders the kept work by cost rate. This is the
+result "the deadline decides the order and the value decides shedding",
+from another direction. "The price of room" states what "worth the room"
+means.
 
 Limits of the frame:
 
 - A flat function gives no urgency. A write that must happen needs a
   cost of delay, or it waits behind all work that has a slope.
-- A refresh has no function of its own. Its value depends on the state
-  of its item of data.
-- Headroom and floors are outside the sum. Headroom is a hedge against
-  work that has not arrived. A floor is a guarantee.
+- A refresh has no fixed function. Its function counts from the last
+  success of its item of data, so it depends on the state of that item.
+- A floor is outside the sum. A floor is a guarantee. Headroom is inside
+  the model: see "The price of room".
 - The exact problem has no practical online solution, so the scheduler
   uses rules that approximate it.
 
-The frame leads to three changes to the model. None is designed yet.
+#### The plan: an ideal model, then a simpler scheduler
+
+The model in this section is an ideal model. We do not plan to implement
+it as stated. The plan has three parts:
+
+1. Refine the ideal model here until it says what the scheduler should
+   do in each case.
+2. Design a simpler scheduler that we can implement, and document it in
+   this sketch too.
+3. Measure the simpler scheduler against the ideal model, for example in
+   a simulation.
+
+So the ideal model can use amounts that a caller could never set, such
+as a number for each importance level. Its purpose is to be the
+reference.
+
+#### The fields of a unit
+
+This is a proposal under discussion. It approximates the function with
+values that a caller can set. Each unit of work has:
+
+- **A reference time and a tolerance.** They give the due time. The
+  tolerance stays available for headroom and possibly for batches.
+- **An importance level.** A level is a class, not a number. A central
+  map from operation to level keeps the levels in order, as in DAGOR.
+  The number of levels is open: perhaps 8, perhaps 10 to 20.
+- **An end point: a level at a time.** Two presets cover the common
+  cases, and a unit has exactly one of them.
+  - "Expires at": the unit reaches the lowest level at that time. This
+    is a request.
+  - "Critical at": the unit reaches the highest level at that time. This
+    is a refresh.
+
+One way to model a refresh with these fields: queue the next refresh
+when the last one succeeds. That success is its reference time. It
+starts at the lowest level and rises. The period is then the time from
+the reference time to the end point.
+
+How the function moves between these points:
+
+- **The first form of the proposal used steps.** The level is constant
+  until the due time. After the due time it moves one level at a time,
+  at an even rate, and it reaches the end level at the end time. The
+  first step is at the due time.
+- **The ideal model uses straight lines and amounts.** See "The two
+  shapes of the ideal model, as formulas". Whether the simpler scheduler
+  uses steps is open.
+
+Two faults of the first form led to the lines:
+
+- **"Constant until the due time" is wrong where a person waits.** It
+  says that on-time work loses nothing by waiting. A rule that follows
+  it starts on-time work only when the work is almost late. But the
+  tolerance is a limit, not a target. So the loss of a request starts at
+  zero at the reference time and rises linearly to the due time, then
+  more steeply.
+  - The cost of waiting before the due time is then the loss at the due
+    time divided by the tolerance. A request with a short tolerance has
+    a high cost and goes early. A batch job with a long tolerance has a
+    low cost and can wait, with no second rule.
+  - The loss is then convex up to the expiry, which is what the
+    generalized cμ rule assumes.
+  - It needs the loss at the due time. One option with no new parameter:
+    spread the first step of the level over the time from the reference
+    time to the due time.
+- **"Constant after the end point" gives no reason to run a late
+  refresh.** The loss of a refresh must keep its slope after the
+  critical time.
+
+#### The two shapes of the ideal model, as formulas
+
+This states the ideal model in one frame: the value of a unit as a
+function of its start time. `t` is the time since the reference time.
+Importance is an amount here, which only the ideal model needs.
+
+A request, with importance `I`, due time `D`, expiry `E` and a slope `m`
+before the due time (`m × D < I`):
+
+| Range of `t` | Value |
+| --- | --- |
+| 0 to `D` | `I − m × t` |
+| `D` to `E` | `(E − t) × (I − m × D) ÷ (E − D)` |
+| after `E` | 0. Drop the unit. |
+
+A refresh, with a due time `D`, a hinge time `H`, a slope `m` from the
+due time to the hinge, and a harm `K` that it reaches at the time `C`
+("critical at"). The order is `D ≤ H < C`, and `m × (C − D) < K`:
+
+| Range of `t` | Value |
+| --- | --- |
+| 0 to `D` | 0 |
+| `D` to `H` | `−m × (t − D)` |
+| after `H` | `−m × (t − D) − n × (t − H)`, with `n = (K − m × (C − D)) ÷ (C − H)` |
+
+Notes:
+
+- The value of a refresh is zero or negative, and it falls with no
+  bound. Zero means "no harm yet". A negative value is the harm that the
+  stale data has done. The same formulas with a plus sign give the loss.
+- **Before `D`, a refresh gains nothing.** `D` is the earliest useful
+  start. A refresh does not run before it only because room is idle.
+- `C` is not a point where the shape changes. It only sets the second
+  slope. The shape changes at `D` and at `H`.
+- `K` is an amount, as `I` is. So a request and a refresh compare with
+  no conversion: at `C`, the refresh has done as much harm as the loss
+  of one request of importance `K`. An earlier candidate gave the same
+  link in another form: a refresh at level `L` loses the value of one
+  unit of level `L` for each tolerance that it waits.
+- The cost rates are constants. For a request: `m`, then a steeper rate.
+  For a refresh: zero, then `m`, then `m + n`. A refresh with these
+  rates says "data older than `H` costs more for each moment". A cost
+  rate that grows with age, as in the Kadota rule, needs a curve.
+- `D` and `m` depend on the source of the data.
+  - **The source publishes on a schedule.** A refresh before the next
+    publication gains nothing. `D` is the time of that publication.
+  - **The source changes at any time.** `D = 0` and a small `m > 0` is a
+    fair model. A pool with no other demand then refreshes without
+    pause, which is acceptable, subject to "The price of room".
+- A request has four values and a refresh has five. A convention for `m`
+  leaves three for a request: an amount, a first time and an end time.
+  It leaves four for a refresh: `K`, `D`, `H` and `C`. The fields of the
+  proposal give `D`, `C` and the level for `K`. They do not give `H`.
 
 #### Expiry becomes part of the priority
 
-Importance stays a set of levels, not a number. Levels alone cannot say
-that important work, when old enough, matters less than newer work of a
-lower level. An expiry says it: after the expiry the work is worth
-nothing, and before it the level holds. Callers can roughly agree on an
-expiry: "after how much delay is this work worth nothing?"
+For the caller, importance stays a set of levels, not a number. Levels
+alone cannot say that important work, when old enough, matters less than
+newer work of a lower level. An expiry says it: after the expiry the
+work is worth nothing, and before it the level holds. Callers can
+roughly agree on an expiry: "after how much delay is this work worth
+nothing?"
 
 - **The expiry belongs to the unit of work,** and it counts from the
   reference time. A retry keeps it. This differs from a timeout, which
@@ -1068,6 +1239,246 @@ expiry: "after how much delay is this work worth nothing?"
 - **An instance of a refresh expires when the next one replaces it.** The
   need does not expire: the next instance carries the older reference
   time.
+
+#### Which work runs first
+
+This is the "run first" test. The findings from the literature come from
+a first-pass reading, except where a line says "from memory".
+
+- **The standard rule is the generalized cμ rule:** serve the work with
+  the highest product of its present cost rate and its service rate. It
+  is optimal only near full load. With constant cost rates it is the cμ
+  rule, which is also "cost of delay divided by duration".
+- **The present cost rate alone fails for deadlines.** Under the
+  generalized cμ rule "the system grants priority to deadline-based jobs
+  only after they have missed their deadlines", which "can be highly
+  suboptimal under normal traffic" (Li, Gurushankar, Harchol-Balter,
+  Scheller-Wolf, 2025). The correction looks ahead: use the cost rate at
+  the present age plus an expected wait. The wait grows with the load.
+  The index for work of class `i` at age `t` is `μ × E[c(t + X)]`. `c` is
+  the cost rate of the class, `μ` is its service rate and `λ` is its
+  arrival rate. `X` is random with a mean of `1 / (μ − λ)`. An earlier
+  index (Aalto) uses a mean of `1 / μ`, which ignores the load.
+- **One lookahead can miss a cliff.** This point is our own. The
+  lookahead is an average over the possible waits, so it sees an expiry
+  only in proportion to its chance. When a start for one job can leave a
+  more valuable job with no start before its expiry, the average is too
+  hopeful. The exact answer needs a plan over several jobs, which is the
+  hard problem. A margin for risk is the practical form.
+- **Deadline work and freshness work in one queue have two known
+  treatments.** The choice between them is open. It decides what the
+  importance level drives.
+  - One index for all work: the deadline is a steep cost, with the
+    lookahead above.
+  - A guaranteed rate for the deadline work, with a counter of the
+    service that it is owed. Freshness work takes the remaining room.
+    This form needs no common scale of value between the two kinds.
+- **Levels against numbers.** Levels are ordinal, and a comparison of
+  losses needs amounts. The rules that the theory gives use numbers.
+  With levels the simpler scheduler can only approximate them.
+  - In the simulations of the 2025 paper, strict classes match the best
+    policy when the cost curves of the classes do not cross during a
+    normal wait. They fail when the curves cross.
+  - Classes with a linear rise over time ("accumulated priority") "never
+    improved upon our policy ... and was often significantly worse".
+  - No theorem states when classes are enough.
+  - Slurm and DAGOR both use strict tiers first and a finer order inside
+    a tier. Slurm's inner order has an age term that rises linearly to a
+    cap.
+  - From memory: value divided by size is valid only when values are
+    numbers on a ratio scale. Ordinal classes do not support it.
+- **Inside one level,** one candidate order is: the work that loses the
+  most by waiting, for each unit of room. That needs the weight of the
+  call. It puts a user request that is about to lose a level before a
+  refresh that stays at the same level.
+
+#### The price of room
+
+The ideal model gives a general definition of headroom. A pool holds
+room back when the value that future work is expected to gain from an
+earlier start is more than the value that present work loses from a
+later start.
+
+- **Headroom is one case of a price for room.** The price is what the
+  best expected future use of the room would deliver. The same price
+  serves the keep test, and it stops a refresh with a very small gain
+  from taking room that a request will soon want.
+- **The size is not a constant.** It depends on how often valuable work
+  arrives, on what that work loses for each moment of waiting, and on
+  how long a start keeps the room. It can be near zero at night.
+- **The key is the cost of waiting, not the tolerance alone.** The
+  section "Pools" keys headroom by a tolerance threshold. In the ideal
+  model, work with a short tolerance and a low importance earns little
+  headroom.
+- **The kind of pool matters.** In a pool that limits calls in progress,
+  room returns when a call ends. In a bucket, a token returns only with
+  time. A pool that looks idle can still have few tokens, so refreshes
+  that never pause cost more there.
+
+The rule that sets the price is open. The ideal model must state it.
+
+##### The test has two sides
+
+A start is a choice between two losses.
+
+- **The loss that the start avoids.** The present unit loses value for
+  each moment that it is held back. For a time `τ` that is about its own
+  cost rate times `τ`. If the unit expires in that time, the loss is all
+  of its remaining value.
+- **The loss that the start causes.** The unit holds room. Work that
+  arrives in that time waits longer or is lost. This is the price.
+
+The unit starts when the first loss is more than the second.
+
+One more point follows, and it is our own. A unit that is held back
+still runs later, and it holds the same room then. So to hold a unit
+back helps only when the price will be lower later, or when the unit is
+allowed to expire. A price that does not change with time gives no
+reason to delay work that must run.
+
+##### What three reviews found
+
+Three reviews looked at this rule: admission control with trunk
+reservation, bid prices in revenue management, and learned prices in
+online allocation. Most classical papers were not reachable. The
+reviews read later papers that restate them. Each source was read in a
+first pass and not checked a second time. A line that says "inference"
+has no source.
+
+**The price is a known quantity.**
+
+- In a system that refuses work, the best rule accepts a class when its
+  reward is at least `h(n) − h(n − 1)`. `h(n)` is the long-run value of
+  a state with `n` free slots. Revenue management calls the same
+  difference the bid price: the value that is lost with one unit of
+  capacity less.
+- The price falls when free room rises. In one small model of our own
+  (10 slots, half loaded with valuable work) it fell by about half for
+  each extra free slot.
+- Littlewood's rule gives the simplest form: price = value of the work
+  that would be displaced × the chance that it is displaced.
+
+**The price has two regimes.** This split is an inference from the
+sources, and we think it is correct.
+
+- **Work that is lost when it cannot start.** A unit that holds a slot
+  for a time `s` displaces about `λ × s` arrivals. The price is linear
+  in `s`.
+- **Work that waits.** For one server with first-come-first-served
+  order, the mean cost that a unit of length `s` causes to later
+  arrivals is `λ × c × s × (v + s ÷ 2) ÷ (1 − ρ)` (Haviv and Ritov,
+  through Jacobovic and Mandjes). `λ` is the arrival rate, `c` is the
+  cost of waiting for each moment, `v` is the work that already waits,
+  and `ρ` is the load. With nothing queued and a low load this is
+  `λ × c × s² ÷ 2`, which was our own first estimate. So the price
+  grows with the square of the call time. The full form has two more
+  parts:
+  - the factor `1 ÷ (1 − ρ)`, because each delayed unit delays later
+    units;
+  - the term in `v`, which is the larger term at high load.
+- **Work that waits and then expires** after a patience `d`: the price
+  is quadratic for `s` below `d` and close to linear above.
+- No formula for many slots was found. The form above applies to the
+  last free slot. With more free slots the price is smaller, by about
+  the geometric factor above.
+- **When work waits, the price also has a direct reading.** It is the
+  index of the best unit that did not get room. This is the price in
+  the Whittle index method. This line is from memory.
+
+**The best-supported simple rule has two parts.**
+
+- **A cut-off by gain for each unit of slot-time.** A fluid model with
+  mean rates only gives the order of the classes and the class at the
+  margin (Levi and Radovanović; Key). When the offered load is below the
+  capacity, the price is zero. Alone, this rule earns at least half of
+  the optimum in the worst case.
+- **A small reserve of free slots that only higher classes can use.**
+  This is trunk reservation: a class takes room only when more than its
+  reserve is free. It is exactly optimal for one resource with equal
+  exponential call times, and asymptotically optimal more widely.
+  - The reserve is small. It grows with the logarithm of the ratio of
+    the values, and it grows fast when the load of the valuable work
+    nears the capacity. It does not grow with the number of slots at a
+    fixed load for each slot.
+  - A rule with no state, such as a fixed share, loses in proportion to
+    `√c` for `c` slots. One reserve threshold lowers this to about
+    `(log c)²` (Balseiro, Ma and Zhang).
+  - The reserve is robust to errors in the arrival rates, because it
+    reads the live count of free slots. A fixed quota for each class is
+    not robust (Zachary and Ziedins).
+  - In our own small model the value curve is flat near the best
+    reserve, and the first one to three reserved slots give most of the
+    gain. Too small a reserve costs more than too large a reserve when
+    the load is high.
+- **With many slots and short calls a reserve has little value,**
+  because a slot becomes free very often (Atar). With few slots or long
+  calls the reserve and the quadratic price matter.
+- **If the valuable work alone is near the capacity,** no rule is close
+  to the fluid bound. The answer is to start no low work.
+
+**A bucket.** No source treats reserves by the level of a token bucket.
+The nearest model is inventory rationing: a class takes stock only when
+the stock is above its level, and the levels are ordered by value (Ha
+1997, through a later paper). An inference for the level of a class: the
+amount of valuable demand that can arrive in the time that the bucket
+needs to regain the tokens, at the quantile `1 − v_class ÷ v_high`.
+
+**A learned price.**
+
+- The standard loop is one line:
+  `price ← max(0, price + step × (room used − room target))` (Li, Sun
+  and Ye; Balseiro, Lu and Mirrokni). In words: raise the price when
+  valuable work waited for room, and lower it when room stayed unused.
+  It needs no model of arrivals, and DAGOR's threshold moves in this
+  way. For steady arrivals its total loss against the best fixed price
+  grows only as `√T` over `T` steps.
+- These results assume a budget that can move across time. Slots and a
+  shallow bucket cannot bank room. No learned-price result was found
+  for slots that return, with unknown arrivals.
+- For such slots a second form exists: a price that is a fixed function
+  of the present free room, exponential in the use (the "Balance" rule).
+  It needs no learning and cannot lag.
+- A queue is a valid price, but only when the system holds a backlog in
+  proportion to the price (Huang and Neely). That backlog is delay, and
+  delay destroys value in our model. A counter gives the same price
+  with no work that waits.
+- One slow loop does not follow a cycle of day and night. A price from
+  the day before did badly on real data in one paper. The supported
+  pattern is a target for each time of day from history, with a fast
+  loop as a correction.
+- Do not solve again for a pure price often and then trust it. In the
+  revenue literature that gives no gain in order and can be worse. The
+  rule must read the state directly.
+
+**What we take from this for the ideal model.** None of this is decided.
+
+- State the price as the loss that a start causes, in the two regimes
+  above, with the factor for load and the term for queued work.
+- Compute what can be computed: we see the queue, so the order of
+  waiting work by gain for each unit of room needs no feedback. Learn
+  only the part that depends on work that has not arrived. This is an
+  inference from DAGOR, which reads its level from a histogram.
+- The simple scheduler to measure against the ideal is then a reserve
+  for each class on the live free count, and levels by tokens for a
+  bucket. A feedback loop can tune the reserves.
+- A short view of the valuable work that comes next has a high value
+  (Bray). Scheduled work is known ahead, so the scheduler has such a
+  view for part of its load.
+
+**Gaps.**
+
+- No source covers our exact case: one kind of work that pays for each
+  moment of waiting, a second kind with a gain that rises with age, and
+  calls that cannot be stopped.
+- The literature treats refused work as lost at a fixed value, so it
+  does not state the first side of the test.
+- No source gives the size of the loss for a fixed reserve under a daily
+  cycle.
+- Feedback has failure modes to design against:
+  - oscillation when a second step comes before the first shows;
+  - a limit that stays low with no probe;
+  - starvation of low classes under one threshold;
+  - retries that add load while the loop sheds.
 
 #### Shedding becomes early notice of expiry
 
@@ -1136,12 +1547,17 @@ places:
 For work that does not merge, such as distinct writes, the change in the
 backlog from one day to the next does give the amount.
 
+The merge itself has support: one pending refresh for each item, the
+latest only, is optimal for age within one family of policies (Jiang and
+others, read in a first pass).
+
 #### A unit of work has a size
 
 A unit has a value, but the scheduler does not know how much room the
 unit will use. Two units of equal value can differ by a factor of 100 in
 calls. The value for each unit of room is what matters, both for which
-unit to shed and for which to run first.
+unit to shed and for which to run first. Every rule of the literature
+divides by size.
 
 - **Definition:** a unit of work is work whose partial completion is
   worth nothing. Work whose parts have separate value is several units.
@@ -1160,6 +1576,10 @@ unit to shed and for which to run first.
   of ten. If it is worth much, measure it from history. If not, a coarse
   hint is the realistic option, and callers need guidance on how to set
   it.
+- **The literature says that coarse sizes are enough.** One bit of
+  advice, large or small, gives "a large fraction of the benefit" of
+  exact sizes (Mitzenmacher, read in a first pass). The risk is work
+  that is much larger than its class says.
 - **A first step, before any decision:** log the room that each unit
   uses today. If sizes spread over several powers of ten, a class by
   power of ten ("about 1, 10, 100 or 1,000 calls") probably gives most
@@ -1168,412 +1588,29 @@ unit to shed and for which to run first.
 - **Smallest-first can starve large units.** The salt that changes over
   time was the guard against that for the shed key.
 
-### A proposal for the fields of a unit
+#### Open questions of the ideal model
 
-This is a proposal under discussion. It approximates the function of "A
-frame: value as a function of start time" with values that a caller can
-set.
-
-This is an ideal model, and we do not plan to implement it as stated.
-The plan has three parts:
-
-1. Refine the ideal model here until it says what the scheduler should
-   do in each case.
-2. Design a simpler scheduler that we can implement, and document it in
-   this sketch too.
-3. Measure the simpler scheduler against the ideal model, for example in
-   a simulation.
-
-So the ideal model can use amounts that a caller could never set, such
-as a number for each level. Its purpose is to be the reference.
-
-Each unit of work has:
-
-- **A reference time and a tolerance.** They give the due time. The
-  tolerance stays available for headroom and possibly for batches.
-- **An importance level.** A level is a class, not a number. A central
-  map from operation to level keeps the levels in order, as in DAGOR.
-  The number of levels is open: perhaps 8, perhaps 10 to 20.
-- **An end point: a level at a time.** Two presets cover the common
-  cases. "Expires at" means that the unit reaches the lowest level at
-  that time. "Critical at" means that it reaches the highest level.
-
-The rule: the level is constant until the due time. After the due time
-it moves one level at a time, at an even rate, and it reaches the end
-level at the end time. The first step is at the due time.
-
-One way to model a refresh with these fields: queue the next refresh when
-the last one succeeds. It starts at the lowest level and rises. The
-period is then the time from the reference time to the end point.
-
-Open questions, which come before the choice of what the level drives:
-
-1. **Rising value and a goal of "the most value".** A scheduler that
-   gets credit for the value at the start time gains by running rising
-   work as late as possible. That is not what we want.
-2. **The level is constant after the end point.** For rising work, the
-   rule must still give a reason to run it then.
-3. **Two readings of the level.** For falling work, the level reads as
-   the value that remains. For rising work, it reads as the cost of each
-   further moment of waiting. One candidate that covers both: each unit
-   has a loss that never decreases as the unit waits. The loss of
-   falling work has a bound, which is its value, and the unit is dropped
-   when the loss reaches the bound. The loss of rising work has no
-   bound, so the unit is never dropped, even at the lowest level. The
-   scheduler's goal is then the smallest total loss.
-4. **The lowest level has two meanings.** For falling work it means
-   "nothing more to lose: drop". For rising work at its start it means
-   "no loss yet", and the unit must stay.
-5. **Which work goes first inside one level.** One candidate: the work
-   that loses the most by waiting, for each unit of room. That needs the
-   weight of the call. It would put a user request that is about to lose
-   a level before a refresh that stays at the same level.
-6. **Levels are ordinal, and a comparison of losses needs amounts.** The
-   rules that the theory gives use numbers. With levels we can only
-   approximate them.
-7. **An early start for rising work.** A refresh at the lowest level
-   must not run only because room is idle. The due time can act as the
-   earliest useful start.
-
-8. **The loss before the due time.** "Constant until the due time" says
-   that on-time work loses nothing by waiting. A rule that follows it
-   starts on-time work only when it is almost late. That is wrong where
-   a person waits: the tolerance is a limit, not a target. A candidate
-   fix: the loss of falling work starts at zero at the reference time
-   and rises linearly to the due time, then more steeply.
-   - The cost of waiting before the due time is then the loss at the due
-     time divided by the tolerance. A request with a short tolerance
-     has a high cost and goes early. A batch job with a long tolerance
-     has a low cost and can wait, with no second rule.
-   - The loss is then convex up to the expiry, which is what the
-     generalized cμ rule assumes.
-   - It needs the loss at the due time. One option with no new
-     parameter: the first step of the level, which the rule above takes
-     at the due time, is spread over the time from the reference time
-     to the due time.
-
-9. **A rule by cost rate alone ignores what a start costs.** Value and
-   loss are one model: the loss at a time is the first value minus the
-   value at that time, and the cost rate is the slope. The largest total
-   value and the smallest total loss are the same goal. But the cost
-   rules of the literature assume that every job is served in the end,
-   so only the order matters. Falling work can expire, and expired work
-   uses no room. The order then changes how much room is used.
-
-   An example. Job A is worth 1000 now and 800 at the next free start.
-   Job B is worth 200 now and 0 at the next free start. Both lose 200,
-   so a rule by cost rate is indifferent. Both orders also give 1000
-   from the two jobs. But "A first" uses one start, because B expires,
-   and "B first" uses two. Room is scarce, so the spare start has value,
-   and "A first" is better.
-
-   So the ideal model needs two tests, as in the frame above. Keep work
-   only if its value at its expected start is worth the room. Order the
-   kept work by cost rate. This is the result "the deadline decides the
-   order and the value decides shedding", from another direction.
-
-10. **What rises for a refresh is the cost rate, not the value.** The
-    value at a start time is the first value minus the loss. A loss
-    with no bound means a value that falls with no bound, so a later
-    start is always worse. The level of rising work in the rule above
-    is therefore a cost rate: the slope of the loss. The level of
-    falling work is an amount of value. To compare the two, a rate
-    needs a time. One candidate: rising work at level `L` loses the
-    value of one unit of level `L` for each tolerance that it waits.
-11. **One lookahead can miss a cliff.** The lookahead is an average over
-    the possible waits, so it sees an expiry only in proportion to its
-    chance. When a start for one job can leave a more valuable job
-    with no start before its expiry, the average is too hopeful. The
-    exact answer needs a plan over several jobs, which is the hard
-    problem. A margin for risk is the practical form.
-
-#### The two shapes of the ideal model, as formulas
-
-This states the ideal model in one frame: the value of a unit as a
-function of its start time. `t` is the time since the reference time.
-Importance is an amount here, which only the ideal model needs. This
-form replaces the steps through levels of the rule above with straight
-lines.
-
-A request, with importance `I`, due time `D`, expiry `E` and a slope `m`
-before the due time (`m × D < I`):
-
-| Range of `t` | Value |
-| --- | --- |
-| 0 to `D` | `I − m × t` |
-| `D` to `E` | `(E − t) × (I − m × D) ÷ (E − D)` |
-| after `E` | 0. Drop the unit. |
-
-A refresh, with a hinge time `H`, a slope `m` before the hinge, and a
-harm `K` that it reaches at the time `C` ("critical at"):
-
-| Range of `t` | Value |
-| --- | --- |
-| 0 to `H` | `−m × t` |
-| after `H` | `−m × t − n × (t − H)`, with `n = (K − m × C) ÷ (C − H)` |
-
-Notes:
-
-- The value of a refresh is zero or negative, and it falls with no
-  bound. Zero means "refreshed at once". A negative value is the harm
-  that the stale data has done. The same formulas with a plus sign give
-  the loss.
-- `C` is not a point where the shape changes. It only sets the second
-  slope. The shape changes at `H`.
-- `K` is an amount, as `I` is. So a request and a refresh compare with
-  no conversion: at `C`, the refresh has done as much harm as the loss
-  of one request of importance `K`.
-- The cost rates are constants: `m` and then a steeper rate, for both
-  shapes. A refresh with these rates says "data older than `H` costs
-  more for each moment". A cost rate that grows with age, as in the
-  Kadota rule, needs a curve.
-- The slope before the hinge depends on the source of the data.
-  - **The source publishes on a schedule.** A refresh before the next
-    publication gains nothing. Add a first range, from 0 to that time,
-    where the value is 0.
-  - **The source changes at any time.** A small `m > 0` is a fair model.
-    A pool with no other demand then refreshes without pause, which is
-    acceptable, subject to the price of room below.
-- Each shape has four values. A convention for `m` leaves three for
-  each: an amount, a first time and an end time.
-
-#### Headroom, in terms of the ideal model
-
-The ideal model gives a more general definition of headroom. A pool
-holds room back when the value that future work is expected to gain from
-an earlier start is more than the value that present work loses from a
-later start.
-
-- **Headroom is then one case of a price for room.** The price is what
-  the best expected future use of the room would deliver. A unit starts
-  only when its gain for each unit of room is above the price. The same
-  price serves the keep test of open question 9, and it stops a refresh
-  with a very small gain from taking room that a request will soon want.
-- **The size is not a constant.** It depends on how often valuable work
-  arrives, on what that work loses for each moment of waiting, and on
-  how long a start keeps the room. It can be near zero at night.
-- **The key is the cost of waiting, not the tolerance alone.** The
-  section "Pools" keys headroom by a tolerance threshold. In the ideal
-  model, work with a short tolerance and a low importance earns little
-  headroom.
-- **The kind of pool matters.** In a pool that limits calls in progress,
-  room returns when a call ends. In a bucket, a token returns only with
-  time. A pool that looks idle can still have few tokens, so refreshes
-  that never pause cost more there.
-
-The rule that sets the price is open. The ideal model must state it.
-
-##### The test has two sides
-
-A start is a choice between two losses.
-
-- **The loss that the start avoids.** The present unit loses value for
-  each moment that it is held back. For a time `τ` that is about its own
-  cost rate times `τ`. If the unit expires in that time, the loss is all
-  of its remaining value.
-- **The loss that the start causes.** The unit holds room. Work that
-  arrives in that time waits longer or is lost. This is the price.
-
-The unit starts when the first loss is more than the second. An earlier
-version of this section stated only the second loss.
-
-One more point follows, and it is our own. A unit that is held back
-still runs later, and it holds the same room then. So to hold a unit
-back helps only when the price will be lower later, or when the unit is
-allowed to expire. A price that does not change with time gives no
-reason to delay work that must run.
-
-##### What three reviews found
-
-Three reviews looked at this rule: admission control with trunk
-reservation, bid prices in revenue management, and learned prices in
-online allocation. Most classical papers were not reachable. The
-reviews read later papers that restate them. Each source was read in a
-first pass and not checked a second time. A line that says "inference"
-has no source.
-
-**The price is a known quantity.**
-
-- In a system that refuses work, the best rule accepts a class when its
-  reward is at least `h(n) − h(n − 1)`. `h(n)` is the long-run value of
-  a state with `n` free slots. Revenue management calls the same
-  difference the bid price: the value that is lost with one unit of
-  capacity less.
-- The price falls when free room rises. In one small model of our own
-  (10 slots, half loaded with valuable work) it fell by about half for
-  each extra free slot.
-- Littlewood's rule gives the simplest form: price = value of the work
-  that would be displaced × the chance that it is displaced.
-
-**The price has two regimes.** This split is an inference from the
-sources, and we think it is correct.
-
-- **Work that is lost when it cannot start.** A unit that holds a slot
-  for a time `s` displaces about `λ × s` arrivals. The price is linear
-  in `s`.
-- **Work that waits.** For one server with first-come-first-served
-  order, the mean cost that a unit of length `s` causes to later
-  arrivals is `λ × c × s × (v + s ÷ 2) ÷ (1 − ρ)` (Haviv and Ritov,
-  through Jacobovic and Mandjes). `λ` is the arrival rate, `c` is the
-  cost of waiting for each moment, `v` is the work that already waits,
-  and `ρ` is the load. With nothing queued and a low load this is
-  `λ × c × s² ÷ 2`, which was our first estimate. That estimate lacked
-  two parts:
-  - the factor `1 ÷ (1 − ρ)`, because each delayed unit delays later
-    units;
-  - the term in `v`, which is the larger term at high load.
-- **Work that waits and then expires** after a patience `d`: the price
-  is quadratic for `s` below `d` and close to linear above.
-- No formula for many slots was found. The form above applies to the
-  last free slot. With more free slots the price is smaller, by about
-  the geometric factor above.
-
-**The best-supported simple rule has two parts.**
-
-- **A cut-off by gain for each unit of slot-time.** A fluid model with
-  mean rates only gives the order of the classes and the class at the
-  margin (Levi and Radovanović; Key). When the offered load is below the
-  capacity, the price is zero. Alone, this rule earns at least half of
-  the optimum in the worst case.
-- **A small reserve of free slots that only higher classes can use.**
-  This is trunk reservation. It is exactly optimal for one resource with
-  equal exponential call times, and asymptotically optimal more widely.
-  - The reserve is small. It grows with the logarithm of the ratio of
-    the values, and it grows fast when the load of the valuable work
-    nears the capacity. It does not grow with the number of slots at a
-    fixed load for each slot.
-  - A rule with no state, such as a fixed share, loses in proportion to
-    `√c` for `c` slots. One reserve threshold lowers this to about
-    `(log c)²` (Balseiro, Ma and Zhang).
-  - The reserve is robust to errors in the arrival rates, because it
-    reads the live count of free slots. A fixed quota for each class is
-    not robust (Zachary and Ziedins).
-  - In our own small model the value curve is flat near the best
-    reserve, and the first one to three reserved slots give most of the
-    gain. Too small a reserve costs more than too large a reserve when
-    the load is high.
-- **With many slots and short calls a reserve has little value,**
-  because a slot becomes free very often (Atar). With few slots or long
-  calls the reserve and the quadratic price matter.
-- **If the valuable work alone is near the capacity,** no rule is close
-  to the fluid bound. The answer is to start no low work.
-
-**A bucket.** No source treats reserves by the level of a token bucket.
-The nearest model is inventory rationing: a class takes stock only when
-the stock is above its level, and the levels are ordered by value (Ha
-1997, through a later paper). An inference for the level of a class: the
-amount of valuable demand that can arrive in the time that the bucket
-needs to regain the tokens, at the quantile `1 − v_class ÷ v_high`.
-
-**A learned price.**
-
-- The standard loop is one line:
-  `price ← max(0, price + step × (room used − room target))` (Li, Sun
-  and Ye; Balseiro, Lu and Mirrokni). For steady arrivals its total
-  loss against the best fixed price grows only as `√T` over `T` steps.
-- These results assume a budget that can move across time. Slots and a
-  shallow bucket cannot bank room. No learned-price result was found
-  for slots that return, with unknown arrivals.
-- For such slots a second form exists: a price that is a fixed function
-  of the present free room, exponential in the use (the "Balance" rule).
-  It needs no learning and cannot lag.
-- A queue is a valid price, but only when the system holds a backlog in
-  proportion to the price (Huang and Neely). That backlog is delay, and
-  delay destroys value in our model. A counter gives the same price
-  with no work that waits.
-- One slow loop does not follow a cycle of day and night. A price from
-  the day before did badly on real data in one paper. The supported
-  pattern is a target for each time of day from history, with a fast
-  loop as a correction.
-- Do not solve again for a pure price often and then trust it. In the
-  revenue literature that gives no gain in order and can be worse. The
-  rule must read the state directly.
-
-**What we take from this for the ideal model.** None of this is decided.
-
-- State the price as the loss that a start causes, in the two regimes
-  above, with the factor for load and the term for queued work.
-- Compute what can be computed: we see the queue, so the order of
-  waiting work by gain for each unit of room needs no feedback. Learn
-  only the part that depends on work that has not arrived. This is an
-  inference from DAGOR, which reads its level from a histogram.
-- The simple scheduler to measure against the ideal is then a reserve
-  for each class on the live free count, and levels by tokens for a
-  bucket. A feedback loop can tune the reserves.
-- A short view of the valuable work that comes next has a high value
-  (Bray). Scheduled work is known ahead, so the scheduler has such a
-  view for part of its load.
-
-**Gaps.** No source covers our exact case: one kind of work that pays
-for each moment of waiting, a second kind with a gain that rises with
-age, and calls that cannot be stopped. The literature treats refused
-work as lost at a fixed value, so it does not state the first side of
-the test. No source gives the size of the loss for a fixed reserve
-under a daily cycle. Failure modes of feedback to design against:
-oscillation when a second step comes before the first shows, a limit
-that stays low with no probe, starvation of low classes under one
-threshold, and retries that add load while the loop sheds.
-
-Not read in the original: Miller, Key, Kelly, Hunt and Laws, Ha, Topkis,
-Gurvich, Armony and Mandelbaum, Talluri and van Ryzin, Levi and
-Radovanović, Mendelson and Whang, Naor, Devanur and Hayes, Balseiro and
-Gur.
-
-#### What the literature says about these questions
-
-A second review looked at scheduling with time-value functions. The
-sources were read in a first pass and not checked a second time, except
-where a line says "from memory".
-
-- **A time-value function is a reward at completion, and by convention
-  it does not rise after its critical time.** Most algorithms accept only
-  step or non-increasing shapes (Ravindran, Jensen and others). A
-  function also has a termination time, at which the scheduler aborts
-  the work. One algorithm, GUS, accepts any shape. It ranks by utility
-  divided by remaining time, so it would run rising work late.
-- **Rising urgency is modelled as a cost of delay.** The system pays a
-  cost while the work waits, and the goal is the smallest total cost. A
-  late start can never reduce it. This agrees with open question 3.
-- **The standard rule is the generalized cμ rule:** serve the work with
-  the highest product of its present cost rate and its service rate. It
-  is optimal only near full load. With constant cost rates it is the cμ
-  rule, which is also "cost of delay divided by duration".
-- **The present cost rate alone fails for deadlines.** Under the
-  generalized cμ rule "the system grants priority to deadline-based jobs
-  only after they have missed their deadlines", which "can be highly
-  suboptimal under normal traffic" (Li, Gurushankar, Harchol-Balter,
-  Scheller-Wolf, 2025). The correction looks ahead: use the cost rate at
-  the present age plus an expected wait. The wait grows with the load.
-  The index for work of class `i` at age `t` is `μ × E[c(t + X)]`. `c` is
-  the cost rate of the class, `μ` is its service rate and `λ` is its
-  arrival rate. `X` is random with a mean of `1 / (μ − λ)`. An earlier
-  index (Aalto) uses a mean of `1 / μ`, which ignores the load.
-- **Deadline work and freshness work in one queue have two known
-  treatments.**
-  - One index for all work: the deadline is a steep cost, with the
-    lookahead above.
-  - A guaranteed rate for the deadline work, with a counter of the
-    service that it is owed. Freshness work takes the remaining room.
-    This form needs no common scale of value between the two kinds.
-- **Levels against numbers.** In the simulations of the 2025 paper,
-  strict classes match the best policy when the cost curves of the
-  classes do not cross during a normal wait. They fail when the curves
-  cross. Classes with a linear rise over time ("accumulated priority")
-  "never improved upon our policy ... and was often significantly
-  worse". No theorem states when classes are enough. Slurm and DAGOR
-  both use strict tiers first and a finer order inside a tier. Slurm's
-  inner order has an age term that rises linearly to a cap.
-- **Size.** Every rule divides by size. Coarse sizes are enough: one bit
-  of advice, large or small, gives "a large fraction of the benefit" of
-  exact sizes (Mitzenmacher). The risk is work that is much larger than
-  its class says.
-- **One pending refresh for each item, the latest only,** is optimal for
-  age within one family of policies (Jiang and others).
-- From memory: value divided by size is valid only when values are
-  numbers on a ratio scale. Ordinal classes do not support it.
-
-Not read: van Mieghem 1995, Locke's thesis, Jensen, Locke and Tokuda
-1985, Hou, Borkar and Kumar 2009, and D-over.
+1. **What the importance level drives.** One index for all work, with a
+   lookahead, or a guaranteed rate for deadline work with a counter of
+   the service that it is owed. See "Which work runs first".
+2. **The margin for a cliff** that one lookahead misses. See "Which work
+   runs first".
+3. **The rule that sets the price of room,** for slots and for a bucket,
+   under a daily cycle. No source covers our exact case. See "The price
+   of room".
+4. **The convention for the slope `m`,** and where the hinge `H` of a
+   refresh comes from. See "The two shapes of the ideal model, as
+   formulas".
+5. **Straight lines or a curve for a refresh.** A cost rate that grows
+   with age, as in "A goal: rank refreshes by weighted staleness", needs
+   a curve.
+6. **Levels in the simpler scheduler.** How many levels, whether the
+   level moves in steps, and how much the scheduler loses against
+   amounts. See "The fields of a unit" and "Which work runs first".
+7. **How careful the test against the expiry is,** and what early notice
+   of a refusal is worth. See "Shedding becomes early notice of expiry".
+8. **The source of the size of a unit,** and a number against a coarse
+   class. See "A unit of work has a size".
 
 ### How far each source was checked
 
@@ -1584,9 +1621,15 @@ Not read: van Mieghem 1995, Locke's thesis, Jensen, Locke and Tokuda
 | CoDel, RFC 8289 | Sections 3 and 4 read |
 | mClock, D3, PDQ, API Priority and Fairness, YARN, `mq-deadline` | Read in a first pass. Not checked a second time |
 | Kubernetes CronJob, Temporal, Airflow, Quartz documents; Kadota and others | Read in a first pass. Not checked a second time |
+| Li, Gurushankar, Harchol-Balter, Scheller-Wolf (2025); Aalto; Ravindran, Jensen and others; GUS; Mitzenmacher; Jiang and others; Slurm; DAGOR | Read in a first pass. Not checked a second time |
+| Zachary and Ziedins; Balseiro, Ma and Zhang; Bray; Atar; Jacobovic and Mandjes; Levi and Shi; Li, Sun and Ye; Balseiro, Lu and Mirrokni; Huang and Neely; Littlewood's rule (Wikipedia); the "Balance" rule (Goyal, Iyengar, Udwani) | Read in a first pass. Not checked a second time |
+| Google SRE book, "Handling Overload" | Read in a first pass. Not checked a second time |
 | Facebook, "Fail at Scale" | A summary with quotes only |
+| Haviv and Ritov; Miller; Key; Kelly; Hunt and Laws; Ha; Topkis; Gurvich, Armony and Mandelbaum; Talluri and van Ryzin; Levi and Radovanović; Mendelson and Whang; Naor; Devanur and Hayes; Balseiro and Gur | Not read in the original. Known through later papers that restate them, or from memory |
+| The Whittle index as a price of room | From memory |
 | Netflix shares; Uber Cinnamon | Not read. From memory or search snippets |
-| Locke; Buttazzo, Spuri, Sensini; skip-over; (m,k)-firm; HFSC; Constant Bandwidth Server | Not read. Leads only |
+| Jensen, Locke and Tokuda (1985); Locke's thesis; van Mieghem (1995); Hou, Borkar and Kumar (2009); D-over | Not read |
+| Buttazzo, Spuri, Sensini; skip-over; (m,k)-firm; HFSC; Constant Bandwidth Server | Not read. Leads only |
 
 ## Open points
 
@@ -1634,7 +1677,9 @@ Not read: van Mieghem 1995, Locke's thesis, Jensen, Locke and Tokuda
 
    "Problem 5: how to detect overload, and when to check" records the
    tests that other systems use. "Shedding becomes early notice of
-   expiry" proposes a test against the expiry, not the tolerance.
+   expiry" proposes a test against the expiry, not the tolerance. It
+   also has a slow test for the pool, and the signals for refresh work
+   that merges.
 5. **Rides for shed items.** Whether an item below the threshold can
    fill spare room in a call, by the rider rule.
 6. **Fallback** when a shared pool cannot be reached: open, or a bounded
@@ -1679,3 +1724,7 @@ Not read: van Mieghem 1995, Locke's thesis, Jensen, Locke and Tokuda
     state can be one record for each item of data, with its last
     success, because missed runs merge. A durable form of the Sharer
     could hold that record.
+14. **The ideal model.** "Open questions of the ideal model" lists what
+    the ideal model must still state. The simpler scheduler and its
+    measurement against the ideal model are not designed yet. See "The
+    plan: an ideal model, then a simpler scheduler".
