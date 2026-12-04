@@ -1247,10 +1247,34 @@ Notes:
   - For a straight line, `h × g(h) − G(h)` is zero. A refresh with a
     constant cost rate is never worth its room by this test. That is a
     second reason for the curve.
-  - Not checked: whether the two ranks are on one scale, so that one
-    queue can compare a request with a refresh. "Run first" in "A
-    frame: value as a function of start time" ranks all work by the
-    slope, which is wrong for a refresh by this argument.
+  - **A common scale exists: the net cost rate of a delay.** A delay of
+    a refresh adds harm at the rate `g(h)`, and it makes the cycle
+    longer, which saves room. The net rate is
+    `(h × g(h) − G(h) − P) ÷ h`. It has the unit of a cost rate, so it
+    compares with the cost rate of a request. It is negative while the
+    refresh is not yet worth its room.
+  - "Run first" in "A frame: value as a function of start time" ranks
+    all work by the slope. That is wrong for a refresh.
+- **A small model supports the common scale.** We solved the model
+  exactly and compared five rules with the best policy, in nine cases.
+  - The model: one slot, calls of one time step, requests that arrive
+    at random with a constant cost rate, and two refresh sources with
+    the square shape and different weights. The price `P` comes from
+    the arrival rate and the weights.
+  - **All work by the slope:** the worst rule. In eight of nine cases
+    it costs 26% to several times more than the best policy, because it
+    refreshes too often and the requests wait.
+  - **Requests always first, refreshes by harm:** 0% to 11% above the
+    best policy.
+  - **The net cost rate against the cost rate of a request:** 0% to 2.7%
+    above the best policy, with no constant to tune.
+  - **Harm minus price against a multiple of the cost rate of a
+    request:** within 1% when the multiple is fitted for each case. The
+    best multiple goes from 0.5 to 16, so this rank has no fixed scale
+    against a request.
+  - The limits of the check: requests have no due time and no expiry,
+    all calls have one size, the pool has one slot, and the rule knows
+    the arrival rate. The script is not in the repository.
 - `D` depends on the source of the data.
   - **The source publishes on a schedule.** A refresh before the next
     publication gains nothing. `D` is the time of that publication.
@@ -1683,10 +1707,12 @@ divides by size.
    of room".
 4. **Whether the default `r = 0.2` of a request is right.** See "The
    two shapes of the ideal model, as formulas".
-5. **The rank of a refresh, and its scale against the rank of a
-   request.** A request ranks by its cost rate. A refresh seems to rank
-   by `h × g(h) − G(h)`, which is its harm for the square shape. See
-   "The two shapes of the ideal model, as formulas".
+5. **The rank of a refresh against a request, beyond the small
+   model.** In the model, the net cost rate of a refresh compares well
+   with the cost rate of a request. Not checked: requests with a due
+   time and an expiry, calls of different sizes, several slots, and a
+   price that the scheduler must learn. See "The two shapes of the
+   ideal model, as formulas".
 6. **Levels in the simpler scheduler.** How many levels, whether the
    level moves in steps, and how much the scheduler loses against
    amounts. Also: whether the simpler scheduler needs a guarantee
