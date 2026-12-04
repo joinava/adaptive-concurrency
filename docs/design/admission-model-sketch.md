@@ -1279,8 +1279,24 @@ a first-pass reading, except where a line says "from memory".
   - In the simulations of the 2025 paper, strict classes match the best
     policy when the cost curves of the classes do not cross during a
     normal wait. They fail when the curves cross.
-  - Classes with a linear rise over time ("accumulated priority") "never
-    improved upon our policy ... and was often significantly worse".
+  - **Classes that age do not close the gap.** An accumulating priority
+    queue gives each class a rate. The priority of a job is the rate of
+    its class times the time that the job has waited, and the highest
+    priority runs first (Stanford, Taylor and Ziedins, 2014; Fajardo and
+    Drekic, 2017, for the form that can stop a running job). This is the
+    usual way to add aging to classes. The 2025 paper tried it against
+    its lookahead index and says: "we found that this policy never
+    improved upon our policy in our experiments and was often
+    significantly worse than our policy, so we chose to omit it to keep
+    the graphs cleaner" (Li, Gurushankar, Harchol-Balter and
+    Scheller-Wolf, "Improving Upon the generalized cμ rule: a Whittle
+    approach", arXiv 2504.10622, section on experiments).
+    - The evidence is weak. The paper shows no figure and no number for
+      this policy, and it does not say how it chose the rates.
+    - The tests use one server that can stop a running job, and cost
+      curves of the paper's own choice. Our calls cannot be stopped.
+    - The two accumulating-priority papers were not read. The
+      description of the policy is from memory.
   - No theorem states when classes are enough.
   - Slurm and DAGOR both use strict tiers first and a finer order inside
     a tier. Slurm's inner order has an age term that rises linearly to a
