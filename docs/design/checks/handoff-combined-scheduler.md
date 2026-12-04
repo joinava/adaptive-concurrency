@@ -346,30 +346,20 @@ So a request has two scores in its life, and both are constants. The
 second is the higher one. A request with `D = E` (a cliff) keeps the
 present lookahead.
 
-Put this rank behind a switch. All structures below use it.
+Put this rank behind a switch. Both selectors below use it.
 
 ### Change 2: the structures
 
-Write three selectors with one interface: add a job, remove a job, and
-"give the best job at `now`". Use one fixed order for ties in all
-three: the older `ref` first, then the lower `id`.
+`D`, `E` and the other fields can differ from one request to the next,
+so queues for each class are not exact. Do not build them.
+
+Write two selectors with one interface: add a job, remove a job, and
+"give the best job at `now`". Use one fixed order for ties in both:
+the older `ref` first, then the lower `id`.
 
 - **F: full scan.** The present behavior with the rank of Change 1.
   It is the reference.
-- **Q: queues for each class.** A class is a set of requests with equal
-  `I`, `D`, `E`, `r`, `cliff_f` and `size`.
-  - Each class has two queues, "before due" and "after due", each in
-    the order of `ref`. Each queue has one constant score.
-  - Before a decision, move requests from the head of the first queue
-    to the second while their due time has passed. The oldest passes
-    first, so only the head needs a check.
-  - Remove expired requests from the head of the second queue in the
-    same way.
-  - A class of cliffs has one queue. Its score rises with age, so the
-    head has the highest score. Score the head at each decision.
-  - A decision compares the heads of the queues.
-- **H: two heaps.** For requests whose fields differ from one request
-  to the next.
+- **H: two heaps.**
   - A heap by score holds the ready requests with `D < E`.
   - A heap by absolute time holds one event for each request: "due" at
     `ref + D − size`, and then "expiry" at `ref + E − size`. Add the
@@ -377,10 +367,11 @@ three: the older `ref` first, then the lower `id`.
   - Before a decision, apply every event whose time has passed: a
     "due" event gives the request its second score, and an "expiry"
     event removes it.
-  - Requests with `D = E` do not fit a heap. Keep them in class queues
-    as in Q.
+  - A request with `D = E` (a cliff) has a score that moves with time,
+    so it does not fit the heap. Keep the cliffs in a list and score
+    each of them at each decision.
 
-Refreshes, in Q and in H:
+Refreshes:
 
 - A group is a set of sources with equal `K ÷ C²`, equal `size`, and
   the same kind (`D = 0`, or `D > 0` with one period).
@@ -392,20 +383,16 @@ Refreshes, in Q and in H:
 The keep test of Task A, if it is present:
 
 - Check it when a request becomes the best choice.
-- In Q, requests of one class fail it in the order of `ref`. Keep a
-  position in each queue: the oldest request that still passes.
-- In H, move a request that fails to a side list. Return the side list
-  to the heap when the price falls.
+- Move a request that fails to a side list. Return the side list to
+  the heap when the price falls.
 
 ### Check 1: the same choice as the full scan
 
 - Write a property test with random jobs, random times and random
-  starts and removals. At each decision, Q and H must return the same
-  job as F.
-- Run it for requests with fixed classes (F against Q and H), and for
-  requests with random fields (F against H).
-- Include a job exactly at its due time and exactly at its expiry, and
-  two jobs with equal scores.
+  starts and removals. Give each request its own random fields. At
+  each decision, H must return the same job as F.
+- Include a job exactly at its due time and exactly at its expiry, two
+  jobs with equal scores, and a mix of cliffs and ramps.
 - Report each case that differs. Do not weaken the test to pass.
 
 ### Check 2: what Change 1 costs in the policy
@@ -422,11 +409,11 @@ Change 1 alters the rank, so it can alter the cost of the policy.
 
 ### Check 3: the benchmark
 
-Measure the time of one decision and of one add, for F, Q and H.
+Measure the time of one decision and of one add, for F and H.
 
 - **Ready requests:** 10, 100, 1 000, 10 000 and 100 000.
-- **Classes:** 4, 32 and 256, and for H also random fields for each
-  request.
+- **Fields:** random for each request.
+- **Share of cliffs:** 0, 10 and 50 percent of the requests.
 - **Sources:** 100 and 10 000, in 4 groups and in 256 groups, and with
   no groups.
 - **Mix of work:** a steady state in which each decision starts one
@@ -451,7 +438,8 @@ Rules for the timing:
 - The table of Check 2.
 - One table for Check 3: time for each decision, score evaluations for
   each decision, and time for each add, for each structure and size.
-- The count of ready requests above which Q and H are faster than F.
+- The count of ready requests above which H is faster than F, for
+  each share of cliffs.
 - Each case in which a structure is not exact, and why.
 
 ## Rules for all tasks
