@@ -1255,17 +1255,35 @@ a first-pass reading, except where a line says "from memory".
   more valuable job with no start before its expiry, the average is too
   hopeful. The exact answer needs a plan over several jobs, which is the
   hard problem. A margin for risk is the practical form.
-- **Deadline work and freshness work in one queue have two known
-  treatments.** The choice between them is open. It decides what the
-  importance level drives.
-  - One index for all work: the deadline is a steep cost, with the
-    lookahead above.
-  - A guaranteed rate for the deadline work, with a counter of the
-    service that it is owed. Freshness work takes the remaining room.
-    This form needs no common scale of value between the two kinds.
-    A floor is the same mechanism, seen from the side of the protected
-    work: a rate, with no credit for idle time, and with bounded
-    lending. See "Problem 4: floors".
+- **The order has two layers, and only the upper layer is open.**
+  - **The lower layer orders the work inside one importance level.** The
+    index with lookahead applies there, in both treatments below. Inside
+    a level the quantities are numbers: the due time, the expiry, the
+    slope and the size. If the level sets the importance `I`, and the
+    slope `m` is in proportion to `I`, then `I` is a common factor of
+    all requests of the level. Their order then needs no amount of
+    value.
+  - One gap stays in the lower layer. A level can hold requests and
+    refreshes. Their comparison needs the ratio of `I` to the harm `K`
+    of a refresh. The level must set both.
+  - **The upper layer decides between levels.** It has two known
+    treatments, and the choice is open. It decides what the importance
+    level drives.
+    - Amounts: each level maps to an amount of value, and one index
+      orders all work. The deadline is a steep cost, with the lookahead
+      above.
+    - Rates: each level of deadline work gets a target rate, with a
+      counter of the service that it is owed (its debt). An arrival
+      raises the debt by the target fraction, and an on-time start
+      lowers it by 1. A level with a positive debt runs first. When no
+      level has a debt, freshness work takes the room. This form needs
+      no common scale of value between levels. It needs a person to
+      set the rates, and a cap on the debt.
+  - The sources for the rate form give each client one unit in each
+    period, so they need no lower layer. Our levels hold many units.
+  - A floor is the rate form, seen from the side of the protected work:
+    a rate, with no credit for idle time, and with bounded lending. See
+    "Problem 4: floors".
 - **Levels against numbers.** Levels are ordinal, and a comparison of
   losses needs amounts. The rules that the theory gives use numbers.
   With levels the simpler scheduler can only approximate them.
@@ -1599,9 +1617,12 @@ divides by size.
 
 #### Open questions of the ideal model
 
-1. **What the importance level drives.** One index for all work, with a
-   lookahead, or a guaranteed rate for deadline work with a counter of
-   the service that it is owed. See "Which work runs first".
+1. **What the importance level drives.** This is the choice between
+   levels only: an amount of value for each level, or a target rate
+   with a counter of the service that the level is owed. Inside a
+   level, the index with lookahead orders the work in both cases. Also
+   open: the ratio of `I` to `K` inside a level. See "Which work runs
+   first".
 2. **The margin for a cliff** that one lookahead misses. See "Which work
    runs first".
 3. **The rule that sets the price of room,** for slots and for a bucket,
