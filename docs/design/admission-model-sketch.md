@@ -1199,13 +1199,24 @@ Notes:
   of one request of importance `K`. An earlier candidate gave the same
   link in another form: a refresh at level `L` loses the value of one
   unit of level `L` for each tolerance that it waits.
-- **`f` and `g` are fractions, so a default is possible and a caller can
-  override it.** `f = 0.1` means "a start at the due time is worth 90%
-  of a start at once". The value of the default is open.
-- **The upper bounds keep the second line steeper than the first.** At
-  `f = D ÷ E` the value of a request is one straight line from `I` to 0
-  at `E`, and the due time means nothing. A default that is a fraction
-  of the bound is valid for every unit: for example `f = 0.5 × D ÷ E`.
+- **`f` and `g` are fractions.** `f = 0.1` means "a start at the due
+  time is worth 90% of a start at once".
+- **The upper bounds keep the second line at least as steep as the
+  first.** At `f = D ÷ E` the value of a request is one straight line
+  from `I` to 0 at `E`, and the due time means nothing. A value above a
+  bound is clamped to the bound.
+- **A caller can give the rate ratio `r` in place of `f`.** `r` is the
+  rate of loss before the due time, divided by the rate after it, with
+  `0 ≤ r ≤ 1`. Then `f = r × D ÷ (E − D + r × D)`. Every `r` in that
+  range gives an `f` within the bound, for every `D` and `E`. The
+  default is `r = 0.2`: before the due time, a request loses value at
+  20% of the rate after it. When `D = E` no rate exists after the due
+  time, and the caller gives `f`.
+- **The defaults for a refresh are `H = D` and `g = 0`.** The refresh
+  then has one rate: no harm until `D`, then a straight line that
+  reaches `K` at `C`. With `D = 0` this is a source that changes at any
+  time. A caller that wants two rates gives both `H` and `g`. `H` is
+  clamped to the range from `D` to `C`, and `g` to its bound.
 - **`I` and `K` are common factors.** They scale the function and do not
   change its shape. So the order of two requests with equal `I` does not
   depend on `I`. See "Which work runs first".
@@ -1214,19 +1225,18 @@ Notes:
   `K × g ÷ (H − D)`, then `K × (1 − g) ÷ (C − H)`. A refresh with these
   rates says "data older than `H` costs more for each moment". A cost
   rate that grows with age, as in the Kadota rule, needs a curve.
-- `D` and `g` depend on the source of the data.
+- `D` depends on the source of the data.
   - **The source publishes on a schedule.** A refresh before the next
     publication gains nothing. `D` is the time of that publication.
-  - **The source changes at any time.** `D = 0` and a small `g > 0` is a
-    fair model. A pool with no other demand then refreshes without
+  - **The source changes at any time.** `D = 0` is a fair model, with
+    the default single rate or with a small `g > 0` before a hinge. A pool with no other demand then refreshes without
     pause, which is acceptable, subject to "The price of room".
-- A request has four values and a refresh has five. Defaults for `f` and
-  `g` leave three for a request: an amount, a first time and an end
-  time. They leave four for a refresh: `K`, `D`, `H` and `C`. The fields
-  of the proposal give `D`, `C` and the level for `K`. They do not give
-  `H`.
-- With `g = 0`, a refresh does no harm until `H`, and `D` only says when
-  a start is allowed.
+- A request has four values and a refresh has five. The defaults leave
+  three for each: an amount, a first time and an end time. The fields of
+  the proposal give them: the level for `I` or `K`, the due time `D`,
+  and `E` or `C`.
+- The ideal model is a reference for measurement. So values that are
+  hard for a caller to set, such as `H` and `g`, are acceptable in it.
 
 #### Expiry becomes part of the priority
 
@@ -1643,9 +1653,9 @@ divides by size.
 3. **The rule that sets the price of room,** for slots and for a bucket,
    under a daily cycle. No source covers our exact case. See "The price
    of room".
-4. **The default values of the early loss `f` and the early harm `g`,**
-   and where the hinge `H` of a refresh comes from. See "The two shapes
-   of the ideal model, as formulas".
+4. **Whether the defaults of the shapes are right:** `r = 0.2` for a
+   request, and one rate for a refresh. See "The two shapes of the
+   ideal model, as formulas".
 5. **Straight lines or a curve for a refresh.** A cost rate that grows
    with age, as in "A goal: rank refreshes by weighted staleness", needs
    a curve.
