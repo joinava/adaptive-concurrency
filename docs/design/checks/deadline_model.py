@@ -67,14 +67,14 @@ class DeadlineModel:
         return cost, branches
 
 
-def make_rule(model, key, refresh_rank):
+def make_rule(model, key, refresh_rank, keep=None):
     """`key(j, t)` gives the rank of a request, as a tuple. The highest rank starts.
     The refresh starts when `refresh_rank(h)` is above the first part of that rank, or
-    when no request waits."""
+    when no request waits. `keep(j, t)`: a request can start only while this holds."""
 
     def rule(s, acts):
         h, _ = s
-        reqs = [a for a in acts if a != "refresh"]
+        reqs = [a for a in acts if a != "refresh" and (keep is None or keep(*a))]
         if not reqs:
             return "refresh"
         best = max(reqs, key=lambda a: key(*a))
@@ -135,6 +135,16 @@ def run_case(case):
             if fitted is None or g < fitted[1]:
                 fitted = (mult * w, g)
         results[f"mean loss over {L} steps against net rate, fitted price ({fitted[0]:g})"] = fitted[1]
+    # The same with the keep test: a request starts only while its value is above the price.
+    for L in [1, 3, 6]:
+        fitted = None
+        for mult in [0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256]:
+            P = mult * w
+            rule = make_rule(model, ahead(L), net(P), keep=lambda j, t, P=P: Vs[j][t] >= P)
+            g, _ = comp.solve(policy=comp.policy_of(rule))
+            if fitted is None or g < fitted[1]:
+                fitted = (P, g)
+        results[f"mean loss over {L} steps, keep test, fitted price ({fitted[0]:g})"] = fitted[1]
     for label, g in results.items():
         lines.append(f"| {label} | {g:.4f} | {100 * (g / best - 1):.2f}% |")
     return "\n".join(lines) + "\n"

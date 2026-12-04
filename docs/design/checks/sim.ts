@@ -22,7 +22,12 @@
 // does not know the future arrivals: it draws its own.
 
 type RequestClass = { name: string; rate: number; I: number; D: number; E: number; r: number; size: number };
-type Source = { w: number; size: number };
+/** With a `period`, the source publishes on a schedule, at `offset + k * period`. Its data
+ * is stale from the first publication after the start of its last refresh. With no
+ * `period`, the data is stale from the start of its last refresh. */
+type Source = { w: number; size: number; period?: number; offset?: number };
+const nextPublication = (s: Source, t: number) =>
+  s.offset! + (Math.floor((t - s.offset!) / s.period!) + 1) * s.period!;
 type Scenario = { name: string; slots: number; classes: RequestClass[]; sources: Source[] };
 
 type Waiting = { cls: number; arrival: number; size: number };
@@ -32,8 +37,10 @@ type View = {
   free: number;
   scenario: Scenario;
   waiting: Waiting[];
-  /** Age of each source, or -1 while its refresh runs. */
+  /** The time for which each source is stale, or -1 while its refresh runs. */
   ages: number[];
+  /** The time to the next publication of each source that publishes on a schedule. */
+  left: number[];
   refreshesRunning: number;
 };
 type Action = { kind: "request"; index: number } | { kind: "refresh"; source: number } | null;
@@ -56,7 +63,20 @@ function value(c: RequestClass, t: number): number {
 
 // ---------- the lower bound and the price ----------
 
+/** For a source on a schedule: refresh at every k-th publication, at once. The data is
+ * then stale for (k - 1) periods and one call time in each cycle. Returns the best k. */
+function bestCycle(s: Source, P: number): { k: number; cost: number } {
+  let best = { k: 1, cost: Infinity };
+  for (let k = 1; k < 10000; k++) {
+    const stale = (k - 1) * s.period! + s.size;
+    const cost = ((s.w * stale * stale) / 2 + P * s.size) / (k * s.period!);
+    if (cost > best.cost) break;
+    best = { k, cost };
+  }
+  return best;
+}
 function sourceCost(s: Source, P: number): number {
+  if (s.period) return bestCycle(s, P).cost;
   const period = Math.max(s.size, Math.sqrt((2 * P * s.size) / s.w));
   return s.w * (period / 2 + s.size) + (P * s.size) / period;
 }
@@ -132,10 +152,20 @@ type IndexOptions = {
   window?: number;
   /** A refresh starts when its harm is above the waiting that it causes to requests. */
   startTest?: "early" | "expiry";
+  /** The rule for a source that publishes on a schedule. "renewal": the same rule as for
+   * the other sources. "rate": rank by the cost rate. "keep": rank by the cost rate, and
+   * start only while the harm that the refresh avoids before the next publication is
+   * above `keepScale` times the price of its room. "cycle": as "keep", and the source
+   * must also lack as many publications as its best cycle for the price skips. */
+  calendar?: "renewal" | "rate" | "keep" | "cycle";
+  keepScale?: number;
+  /** The start test also applies to a source that publishes on a schedule. */
+  calendarStartTest?: boolean;
   observe?: (view: View, dt: number) => void;
 };
 function indexPolicy(o: IndexOptions): Policy {
   let d: Demand | undefined;
+  let cycles: number[] | undefined;
   function best(v: View, strict: boolean) {
     const sc = v.scenario;
     const P = o.price();
@@ -157,9 +187,23 @@ function indexPolicy(o: IndexOptions): Policy {
       const age = v.ages[i];
       if (age <= 0) continue;
       const s = sc.sources[i];
-      const x = o.refreshRank(s, age, P);
+      const scheduled = s.period !== undefined && (o.calendar ?? "renewal") !== "renewal";
+      const x = scheduled ? (s.w * age) / s.size : o.refreshRank(s, age, P);
       if (x <= srcRank) continue;
-      if (strict) {
+      if (strict && scheduled) {
+        // The harm that a start now avoids before the next publication.
+        const end = Math.max(v.left[i], s.size);
+        const avoided = (s.w * ((age + end) ** 2 - (age + s.size) ** 2)) / 2;
+        if (o.calendar === "cycle") {
+          cycles ??= sc.sources.map((x) => (x.period ? bestCycle(x, P).k : 1));
+          if (age <= (cycles[i] - 1) * s.period! - 1e-9) continue;
+        }
+        if (o.calendar !== "rate" && avoided <= (o.keepScale ?? 1) * P * s.size) continue;
+        if (o.calendarStartTest && o.startTest) {
+          d ??= demand(sc, o.startTest);
+          if (avoided <= waitingCaused(sc, d, s.size, v.refreshesRunning + 1)) continue;
+        }
+      } else if (strict) {
         if (o.startTest) {
           d ??= demand(sc, o.startTest);
           if (s.w * age * age * 0.5 <= waitingCaused(sc, d, s.size, v.refreshesRunning + 1)) continue;
@@ -195,6 +239,23 @@ function rules(sc: Scenario, oracle: number): Policy[] {
   let learned = 1;
   const step = 0.05;
   const price = () => oracle;
+  if (sc.sources.some((x) => x.period)) {
+    const common = { price, refreshRank: netRate, keep: true, startTest: "early" as const };
+    const keepAt = (scale: number) =>
+      indexPolicy({ ...common, name: `S${scale}. cost rate, keep test at ${scale} x the price`, calendar: "keep", keepScale: scale });
+    return [
+      indexPolicy({ ...common, name: "R. the rule of the other kind (net rate)", calendar: "renewal" }),
+      indexPolicy({ ...common, name: "S0. cost rate, no keep test", calendar: "rate" }),
+      keepAt(0.25),
+      keepAt(1),
+      indexPolicy({ ...common, name: "U. S0 with the start test", calendar: "rate", calendarStartTest: true }),
+      indexPolicy({ ...common, name: "V0. cost rate, skip by the best cycle", calendar: "cycle", keepScale: 0 }),
+      indexPolicy({ ...common, name: "V0.25. V0 and the keep test at 0.25 x the price", calendar: "cycle", keepScale: 0.25 }),
+      indexPolicy({ ...common, name: "V1. V0 and the keep test at 1 x the price", calendar: "cycle", keepScale: 1 }),
+      indexPolicy({ ...common, name: "W. V0 with the start test", calendar: "cycle", keepScale: 0, calendarStartTest: true }),
+      indexPolicy({ name: "I. requests first by loss rate, refreshes by harm", price: () => 0, refreshRank: harm, requestsFirst: true }),
+    ];
+  }
   return [
     indexPolicy({ name: "A. loss rate against net rate", price, refreshRank: netRate }),
     indexPolicy({ name: "B. A with the keep test", price, refreshRank: netRate, keep: true }),
@@ -317,6 +378,12 @@ class Sim {
     this.free = sc.slots;
   }
 
+  /** The time from which the data of a source is stale. */
+  staleFrom(i: number): number {
+    const s = this.sc.sources[i];
+    return s.period ? nextPublication(s, this.lastStart[i]) : this.lastStart[i];
+  }
+
   /** A copy of the present state with new random arrivals. Its cost starts at zero. */
   fork(seed: number): Sim {
     const f = new Sim(this.sc, 7_000_000 + seed, -Infinity);
@@ -338,7 +405,8 @@ class Sim {
       free: this.free,
       scenario: this.sc,
       waiting: this.waiting,
-      ages: this.sc.sources.map((_, i) => (this.refreshing[i] ? -1 : this.now - this.lastStart[i])),
+      ages: this.sc.sources.map((_, i) => (this.refreshing[i] ? -1 : this.now - this.staleFrom(i))),
+      left: this.sc.sources.map((s) => (s.period ? nextPublication(s, this.now) - this.now : Infinity)),
       refreshesRunning,
     };
   }
@@ -367,8 +435,9 @@ class Sim {
     const from = Math.max(this.now, this.warmup);
     if (next > from) {
       for (let i = 0; i < sc.sources.length; i++) {
-        const a0 = from - this.lastStart[i];
-        const a1 = next - this.lastStart[i];
+        const base = this.staleFrom(i);
+        const a0 = Math.max(0, from - base);
+        const a1 = Math.max(0, next - base);
         this.cost += (sc.sources[i].w * (a1 * a1 - a0 * a0)) / 2;
       }
     }
@@ -423,7 +492,12 @@ class Sim {
     let total = 0;
     for (let i = 0; i < this.sc.sources.length; i++) {
       const s = this.sc.sources[i];
-      const age = this.now - this.lastStart[i];
+      const age = this.now - this.staleFrom(i);
+      if (s.period) {
+        // A source on a schedule: the harm until its next publication.
+        if (age > 0) total += s.w * age * (nextPublication(s, this.now) - this.now);
+        continue;
+      }
       const period = Math.sqrt((2 * price * s.size) / s.w);
       total += age < period ? s.w * (period * age - (age * age) / 2) : s.w * ((period * period) / 2 + (age - period));
     }
@@ -470,12 +544,50 @@ function scenario(slots: number, load: number, sourcesForEachSlot: number, short
 const MARGIN = Number(process.env.MARGIN ?? 1);
 const HORIZON = Number(process.env.HORIZON ?? 25);
 const SAMPLES = Number(process.env.SAMPLES ?? 12);
+/** Sources that publish on a schedule. `demand` is the room that one refresh for each
+ * publication needs, as a fraction of the slots. `aligned`: all publish at the same times. */
+function scheduled(slots: number, demand: number, aligned: boolean): Source[] {
+  const out: Source[] = [];
+  let room = 0;
+  for (let i = 0; room < demand * slots; i++) {
+    const size = [0.5, 1, 2, 4][i % 4];
+    const period = [8, 16, 32, 64][(i + Math.floor(i / 4)) % 4];
+    out.push({ w: 0.01 * Math.pow(100, (i % 7) / 6), size, period, offset: aligned ? 0 : ((i * 0.618034) % 1) * period });
+    room += size / period;
+  }
+  return out;
+}
+function calendarScenario(slots: number, load: number, demand: number, aligned: boolean, mixed = false): Scenario {
+  const base = scenario(slots, load, mixed ? 2 : 0);
+  const srcs = scheduled(slots, demand, aligned);
+  return {
+    ...base,
+    name: `${slots} slots, request load ${load}, ${srcs.length} sources on a schedule that want ${demand} of the room` +
+      `${aligned ? ", all publish together" : ""}${mixed ? `, and ${base.sources.length} other sources` : ""}`,
+    sources: [...base.sources, ...srcs],
+  };
+}
+
 const args = process.argv.slice(2);
 const withPlanner = args.includes("--rollout");
+const withCalendar = args.includes("--calendar");
 const only = args.filter((a) => !a.startsWith("--"));
 
 const SCENARIOS: Scenario[] = [];
-if (withPlanner) {
+if (withCalendar) {
+  const slotCounts = withPlanner ? [2] : [2, 8, 32];
+  for (const slots of slotCounts) {
+    for (const load of [0.3, 0.9]) {
+      for (const demand of [0.4, 1.0]) {
+        for (const aligned of [false, true]) SCENARIOS.push(calendarScenario(slots, load, demand, aligned));
+      }
+    }
+  }
+  if (!withPlanner) {
+    SCENARIOS.push(calendarScenario(8, 0.6, 2.0, false), calendarScenario(8, 1.2, 0.4, false));
+    SCENARIOS.push(calendarScenario(8, 0.6, 0.4, false, true), calendarScenario(8, 0.6, 1.0, true, true));
+  }
+} else if (withPlanner) {
   for (const short of [false, true]) {
     for (const load of [0.6, 1.2]) SCENARIOS.push(scenario(2, load, 4, short));
   }
@@ -490,7 +602,7 @@ if (withPlanner) {
 }
 
 const seeds = withPlanner ? [1, 2] : [1, 2, 3];
-const [horizon, warmup] = withPlanner ? [900, 150] : [5000, 1000];
+const [horizon, warmup] = withPlanner ? [900, 150] : withCalendar ? [3200, 640] : [5000, 1000];
 for (const sc of SCENARIOS) {
   if (only.length > 0 && !only.some((o) => sc.name.includes(o))) continue;
   const b = bound(sc);
@@ -502,10 +614,17 @@ for (const sc of SCENARIOS) {
   const makers: (() => Policy)[] = [];
   for (let k = 0; k < count; k++) makers.push(() => rules(sc, b.price)[k]);
   if (withPlanner) {
-    // Keep rules A, B, E and I, and add a planner on B and on E.
-    const keepRules = [0, 1, 4, 8].map((k) => makers[k]);
-    makers.length = 0;
-    makers.push(...keepRules, () => rollout("B", keepRules[1], b.price, HORIZON, SAMPLES), () => rollout("E", keepRules[2], b.price, HORIZON, SAMPLES));
+    if (withCalendar) {
+      // Keep rules S0, S0.25 and V0, and add a planner on S0.25 and on V0.
+      const keepRules = [1, 2, 5].map((k) => makers[k]);
+      makers.length = 0;
+      makers.push(...keepRules, () => rollout("S0.25", keepRules[1], b.price, HORIZON, SAMPLES), () => rollout("V0", keepRules[2], b.price, HORIZON, SAMPLES));
+    } else {
+      // Keep rules A, B, E and I, and add a planner on B and on E.
+      const keepRules = [0, 1, 4, 8].map((k) => makers[k]);
+      makers.length = 0;
+      makers.push(...keepRules, () => rollout("B", keepRules[1], b.price, HORIZON, SAMPLES), () => rollout("E", keepRules[2], b.price, HORIZON, SAMPLES));
+    }
   }
   for (const make of makers) {
     const runs = seeds.map((seed) => {
