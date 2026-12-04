@@ -1327,11 +1327,39 @@ Notes:
   shapes. A refresh with these rates says "data older than `H` costs
   more for each moment". A cost rate that grows with age, as in the
   Kadota rule, needs a curve.
-- With `m = 0`, a refresh gains nothing from a start before `H`. With
-  `m > 0`, an idle pool refreshes without pause, unless a start has a
-  least cost.
+- The slope before the hinge depends on the source of the data.
+  - **The source publishes on a schedule.** A refresh before the next
+    publication gains nothing. Add a first range, from 0 to that time,
+    where the value is 0.
+  - **The source changes at any time.** A small `m > 0` is a fair model.
+    A pool with no other demand then refreshes without pause, which is
+    acceptable, subject to the price of room below.
 - Each shape has four values. A convention for `m` leaves three for
   each: an amount, a first time and an end time.
+
+#### Headroom, in terms of the ideal model
+
+The ideal model gives a more general definition of headroom. A pool
+holds room back when the value that future work is expected to gain from
+an earlier start is more than the value that present work loses from a
+later start.
+
+- **Headroom is then one case of a price for room.** The price is what
+  the best expected future use of the room would deliver. A unit starts
+  only when its gain for each unit of room is above the price. The same
+  price serves the keep test of open question 9, and it stops a refresh
+  with a very small gain from taking room that a request will soon want.
+- **The size is not a constant.** It depends on how often valuable work
+  arrives, on what that work loses for each moment of waiting, and on
+  how long a start keeps the room. It can be near zero at night.
+- **The key is the cost of waiting, not the tolerance alone.** The
+  section "Pools" keys headroom by a tolerance threshold. In the ideal
+  model, work with a short tolerance and a low importance earns little
+  headroom.
+- **The kind of pool matters.** In a pool that limits calls in progress,
+  room returns when a call ends. In a bucket, a token returns only with
+  time. A pool that looks idle can still have few tokens, so refreshes
+  that never pause cost more there.
 
 #### What the literature says about these questions
 
