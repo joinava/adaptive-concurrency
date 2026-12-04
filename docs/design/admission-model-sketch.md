@@ -1697,15 +1697,25 @@ What the checks show:
   over a window near the time to the expiry is within 3%. This supports
   the lookahead of "Which work runs first", and it shows that the window
   must grow with the wait.
-- **Several slots with long refreshes need a reserve.** The rank alone
-  is 17% above the best policy when requests are costly. A limit on the
-  slots that refreshes hold closes the gap there, and it costs 10% where
-  requests are cheap. The rule that sets the reserve is open.
+- **Several slots with long refreshes need a reserve, and a start test
+  gives it.** The rank alone is 17% above the best policy when requests
+  are costly. The test: a refresh starts only when its harm is above the
+  cost of the waiting that it causes to requests. That cost is near
+  zero while free slots remain for the requests. It grows with the
+  square of the size when the refresh takes the last slot. With the
+  test, the two hard cases are 1.4% and 6.5% above the best policy, and
+  the other cases change by 2 points at most. This is the two-sided
+  test of "The price of room", with a price that depends on the free
+  slots.
+- **With the keep test and the start test, the rule is 1% to 6% above
+  the lower bound** for 8 and 32 slots. For 2 slots it is 12% to 35%
+  above, and a planner that searches one decision ahead gains 1.5% at
+  most. So most of that gap is the bound.
 - **"Requests always first" fails** when the requests can fill the pool,
   because the refreshes never run.
 
 What the checks do not show: a daily cycle, calls that fail, batches,
-sizes that are not known, and a price that is learned well.
+sizes that are not known, a bucket, and a price that is learned well.
 
 #### Open questions of the ideal model
 
@@ -1717,17 +1727,19 @@ sizes that are not known, and a price that is learned well.
    first".
 2. **The margin for a cliff** that one lookahead misses. See "Which work
    runs first".
-3. **The rule that sets the price of room,** for slots and for a bucket,
-   under a daily cycle. No source covers our exact case. See "The price
-   of room". The checks show that a reserve for
-   requests is needed with several slots and long refreshes, and that a
-   fixed reserve is wrong when requests are cheap.
+3. **The rule that sets the price of room,** for a bucket, and under a
+   daily cycle. For slots, the checks support two parts: a price from
+   the load for the order and the keep test, and a start test for a
+   refresh that depends on the free slots. Neither part is tested with
+   a learned price that works well. See "The price of room" and "Checks
+   of the ideal model".
 4. **Whether the default `r = 0.2` of a request is right.** See "The
    two shapes of the ideal model, as formulas".
 5. **The parts of the rank that the checks leave open.** The window of
-   the lookahead for a request, and its relation to the wait. Whether a
-   rank is divided by the size. How the scheduler learns the price. See
-   "Checks of the ideal model".
+   the lookahead for a request: it matters with one slot and near
+   expiries, and it has no effect in the simulation. Whether a rank is
+   divided by the size. How the scheduler learns the price. See "Checks
+   of the ideal model".
 6. **Levels in the simpler scheduler.** How many levels, whether the
    level moves in steps, and how much the scheduler loses against
    amounts. Also: whether the simpler scheduler needs a guarantee

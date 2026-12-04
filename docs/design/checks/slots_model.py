@@ -98,6 +98,51 @@ def make_rule(model, req_rank, src_rank, need_positive=False, cap=None, soft=Fal
     return rule
 
 
+def waiting_caused(m, p, c, sR, size, held):
+    """The cost of the waiting that one more refresh causes. `held` counts the slots that
+    refreshes hold after the start. The call blocks for `size - 1` further steps."""
+    span = size - 1
+    if span <= 0:
+        return 0.0
+    avail = m - held
+    if avail <= 0:
+        # No slot is left for requests. The backlog grows for the whole call and then drains.
+        slack = max(0.1, 1 - p * sR / max(1, m - held + 1))
+        return c * p * span * span / (2 * slack)
+    # The requests in service follow a binomial law. Count those above the slots left.
+    excess = sum(math.comb(sR, k) * p**k * (1 - p) ** (sR - k) * (k - avail) for k in range(avail + 1, sR + 1))
+    # More than one request can also be in service at one time when requests queue.
+    return c * excess * span
+
+
+def make_start_test_rule(model, req_rank, src_rank, gain, cost):
+    """Order by rank, as `make_rule`. A refresh starts only when `gain(i, age)` is above
+    `cost(i, slots that refreshes hold after the start)`."""
+
+    def rule(s, acts):
+        ages, rems, n, _ = s
+        slots = model.free(s)
+        running = sum(1 for r in rems if r > 0)
+        idle = sorted(((src_rank(i, ages[i]), i) for i, r in enumerate(rems) if r == 0), reverse=True)
+        chosen = []
+        waiting = n
+        for rank, i in idle:
+            if slots <= 0:
+                break
+            if waiting > 0 and rank <= req_rank:
+                take = min(waiting, slots)
+                waiting -= take
+                slots -= take
+                if slots <= 0:
+                    break
+            if gain(i, ages[i]) > cost(i, running + len(chosen) + 1):
+                chosen.append(i)
+                slots -= 1
+        return tuple(sorted(chosen))
+
+    return rule
+
+
 def run_case(case):
     name, m, p, c, sR, sources = case
     P, T = price(m, p, sR, sources)
@@ -118,6 +163,14 @@ def run_case(case):
         "net rate w*(h-T*), per unit of room": make_rule(model, c / sR, lambda i, h: w[i] * (h - T[i]) / sz[i]),
     }
     rules["net rate at the age one step ahead"] = make_rule(model, c / sR, lambda i, h: net(i, h + 1))
+    harm = lambda i, h: w[i] * h * h / 2
+    caused = lambda i, held: waiting_caused(m, p, c, sR, sz[i], held)
+    rules["net rate, start when the harm is above the waiting caused"] = make_start_test_rule(
+        model, c / sR, net, harm, caused
+    )
+    rules["net rate, start when the harm is above the price and the waiting caused"] = make_start_test_rule(
+        model, c / sR, net, harm, lambda i, held: P * sz[i] + caused(i, held)
+    )
     if m > 1:
         rules["net rate, refreshes hold at most m-1 slots"] = make_rule(model, c / sR, net, cap=m - 1)
         load = math.ceil(p * sR - 1e-9)

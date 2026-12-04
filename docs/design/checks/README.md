@@ -9,6 +9,7 @@ Each script prints the tables in its `results-*.md` file.
 | `slots_model.py` | Exact solution | Sizes, slot counts, harm levels | `python3 slots_model.py > results-slots.md` |
 | `deadline_model.py` | Exact solution | Due times and expiries | `python3 deadline_model.py > results-deadline.md` |
 | `sim.ts` | Simulation, with a lower bound | All of these together, 2 to 32 slots | `node --experimental-strip-types sim.ts > results-sim.md` |
+| `sim.ts --rollout` | Simulation, with a planner | The cases with 2 slots | `node --experimental-strip-types sim.ts --rollout > results-planner.md` |
 
 `mdp.py` is the solver that the two Python scripts share. The Python
 scripts need `numpy`. Each run takes 5 to 10 minutes.
@@ -24,6 +25,12 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
   only. No policy can cost less. The bound ignores the waiting that
   random arrivals cause, so it is loose for a pool with few slots.
 
+- **The planner.** At each decision, the planner tries each of a few
+  choices, simulates 25 time units ahead with a rule, and takes the
+  cheapest choice. It draws its own arrivals, so it does not know the
+  future. If the planner gains little over the rule, the rule is near
+  the best that a search of one step can find.
+
 ## The rules
 
 - **Net rate of a refresh.** `(harm − price × size) ÷ (age × size)`, with
@@ -33,6 +40,12 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
   window of waiting, divided by the window and by the size.
 - **Keep test.** A request starts only while its value is above
   `price × size`.
+- **Start test.** A refresh starts only when its harm is above the cost
+  of the waiting that it causes to requests. That cost depends on the
+  slots that refreshes hold: it is near zero while free slots remain for
+  the requests, and it grows with the square of the size when the
+  refresh takes the last slot. The cost rate of a waiting request in it
+  is the loss rate before the due time.
 - **The price** comes from the relaxed problem, except where a table
   says "fitted" or "learned".
 
@@ -47,12 +60,14 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
    several times above the best policy, and 31% to 89% above the bound.
 3. **Rank ÷ size is not settled.** The rank with and without the
    division differ by 4 points or less, in both directions.
-4. **Several slots with long refreshes need a reserve, and the rule for
-   it is open.** With costly requests and refreshes of 4 steps, the rank
-   alone is 17% above the best policy. A limit on the slots that
-   refreshes hold gives 1.4% (two slots) and 4.6% (three slots). The
-   same limit costs 10% where requests are cheap. A test of the gain
-   against the waiting caused gives 7% to 19%, so it is no answer yet.
+4. **Several slots with long refreshes need a reserve, and the start
+   test gives it.** With costly requests and refreshes of 4 steps, the
+   rank alone is 17% above the best policy. With the start test it is
+   1.4% (two slots) and 6.5% (three slots). In the ten other exact
+   cases the start test changes the result by 2 points at most. A fixed
+   limit on the slots that refreshes hold also gives 1.4%, but it costs
+   10% where requests are cheap. A start test that also adds the price
+   of the room is worse in every case.
 5. **A request that can expire needs a longer lookahead.** With one
    slot, the loss of the next step as the rank is 4% above the best
    policy at light load, and 25% to 50% near the limit and in overload.
@@ -64,11 +79,26 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
 7. **In the simulation, the keep test matters most.** With it, the rule
    is 2% to 9% above the bound for 8 and 32 slots, in all loads from 0.3
    to 1.2. Without it, the rule is 5% to 26% above. For 2 slots the rule
-   is 14% to 23% above the bound, and the bound is loose there.
-8. **A learned price costs 0 to 19 points more than the price from the
-   bound.** The learning rule is a first attempt.
-9. **The window of the lookahead had no effect in the simulation.** The
-   expiries there are far against the waits.
+   is 14% to 24% above the bound, and the bound is loose there.
+8. **The start test helps in the simulation too.** It lowers the cost in
+   17 of 18 scenarios, by 0.1 to 4 points. The rule is then 1% to 6%
+   above the bound for 8 and 32 slots. A start test with a higher cost
+   rate for a waiting request (importance ÷ expiry) is worse: up to 31%
+   above the bound.
+9. **For 2 slots, most of the gap to the bound is the bound.** The
+   planner gains 1.5% at most over the rule with the keep test and the
+   start test, in four scenarios.
+10. **With expiries a few call times away, the gap to the bound grows:**
+    33% to 35% for 2 slots, 18% to 21% for 4 slots, 7% to 10% for 8
+    slots. The planner gains 1.5% at most for 2 slots, so the rule is
+    not the main cause there.
+11. **The window of the lookahead has no effect in the simulation,**
+    with far and with near expiries. A request there almost always
+    ranks above a refresh, and requests start as soon as a slot is free.
+    The window matters in the exact model with one slot, where a request
+    and a refresh are close in rank.
+12. **A learned price costs 0 to 22 points more than the price from the
+    bound.** The learning rule is a first attempt.
 
 ## Limits
 
@@ -79,5 +109,7 @@ scripts need `numpy`. Each run takes 5 to 10 minutes.
 - The arrival rates are constant: no daily cycle.
 - The scale of the harm against the importance in the simulation is a
   choice of the scenario.
-- A planner that improves on a rule (rollout) is not built. It would
-  show how much of the gap to the bound is the rule.
+- The planner looks one decision ahead. It can miss a gain that needs a
+  plan of several decisions. It ran for 2 slots only.
+- The start test is checked against the best policy in 12 small cases
+  and against the bound in 18 scenarios. Its form came from those cases.

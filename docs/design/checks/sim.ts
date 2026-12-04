@@ -1,6 +1,6 @@
-// Check 3: a simulation of larger cases, with a lower bound.
+// Check 3: a simulation of larger cases, with a lower bound and a planner.
 //
-// Run: node --experimental-strip-types sim.ts
+// Run: node --experimental-strip-types sim.ts [--rollout] [part of a scenario name ...]
 //
 // The model:
 // - A pool has `slots` slots. A call holds one slot for its size, in time units.
@@ -16,12 +16,17 @@
 // The lower bound comes from a relaxed problem: the limit on the slots holds on average
 // only. No policy can cost less than the bound. The bound ignores all waiting that
 // random arrivals cause, so it is loose for a pool with few slots.
+//
+// The planner (`--rollout`) improves on a rule. At each decision it tries each of a few
+// choices, simulates some time ahead with the rule, and takes the cheapest choice. It
+// does not know the future arrivals: it draws its own.
 
 type RequestClass = { name: string; rate: number; I: number; D: number; E: number; r: number; size: number };
 type Source = { w: number; size: number };
 type Scenario = { name: string; slots: number; classes: RequestClass[]; sources: Source[] };
 
 type Waiting = { cls: number; arrival: number; size: number };
+type Run = { end: number; source: number; start: number };
 type View = {
   now: number;
   free: number;
@@ -32,7 +37,13 @@ type View = {
   refreshesRunning: number;
 };
 type Action = { kind: "request"; index: number } | { kind: "refresh"; source: number } | null;
-type Policy = { name: string; decide(view: View): Action; observe?(view: View, dt: number): void };
+type Policy = {
+  name: string;
+  decide(view: View, sim: Sim): Action;
+  observe?(view: View, dt: number): void;
+  /** Other choices that a planner can try. */
+  candidates?(view: View): Action[];
+};
 
 // ---------- value functions ----------
 
@@ -45,14 +56,14 @@ function value(c: RequestClass, t: number): number {
 
 // ---------- the lower bound and the price ----------
 
-function sourceCost(s: Source, P: number): { cost: number; period: number } {
+function sourceCost(s: Source, P: number): number {
   const period = Math.max(s.size, Math.sqrt((2 * P * s.size) / s.w));
-  return { cost: s.w * (period / 2 + s.size) + (P * s.size) / period, period };
+  return s.w * (period / 2 + s.size) + (P * s.size) / period;
 }
 function relaxedCost(sc: Scenario, P: number): number {
   let total = -P * sc.slots;
   for (const c of sc.classes) total += c.rate * Math.min(P * c.size, c.I);
-  for (const s of sc.sources) total += sourceCost(s, P).cost;
+  for (const s of sc.sources) total += sourceCost(s, P);
   return total;
 }
 function bound(sc: Scenario): { price: number; cost: number } {
@@ -70,14 +81,42 @@ function bound(sc: Scenario): { price: number; cost: number } {
   return { price, cost: relaxedCost(sc, price) };
 }
 
-// ---------- policies ----------
+// ---------- the waiting that a refresh causes ----------
 
-/** The mean loss rate of a request over the next `ahead` time units, for each unit of room. */
-function requestRate(sc: Scenario, w: Waiting, now: number, ahead: number): number {
-  const c = sc.classes[w.cls];
-  const t = now - w.arrival;
-  return (value(c, t) - value(c, t + ahead)) / ahead / w.size;
+/** The mean of `max(0, N - k)` for a Poisson `N` with the mean `rho`. */
+function poissonExcess(rho: number, k: number): number {
+  let p = Math.exp(-rho);
+  let below = 0; // sum over n <= k of (k - n) * p(n)
+  for (let n = 0; n <= k; n++) {
+    below += (k - n) * p;
+    p *= rho / (n + 1);
+  }
+  return rho - k + below;
 }
+type Demand = { load: number; rate: number; costRate: number };
+function demand(sc: Scenario, costRate: "early" | "expiry"): Demand {
+  let load = 0;
+  let rate = 0;
+  let cost = 0;
+  for (const c of sc.classes) {
+    load += c.rate * c.size;
+    rate += c.rate;
+    cost += c.rate * (costRate === "early" ? (c.I * earlyLoss(c)) / c.D : c.I / c.E);
+  }
+  return { load, rate, costRate: cost / rate };
+}
+/** The cost of the waiting that one more refresh of the size `size` causes to requests. */
+function waitingCaused(sc: Scenario, d: Demand, size: number, held: number): number {
+  const avail = sc.slots - held;
+  if (avail <= 0) {
+    const slack = Math.max(0.1, 1 - d.load / Math.max(1, avail + 1));
+    return (d.costRate * d.rate * size * size) / (2 * slack);
+  }
+  return d.costRate * poissonExcess(d.load, avail) * size;
+}
+
+// ---------- rules ----------
+
 const netRate = (s: Source, age: number, P: number) => (s.w * age * age * 0.5 - P * s.size) / (age * s.size);
 
 type IndexOptions = {
@@ -91,104 +130,84 @@ type IndexOptions = {
   keep?: boolean;
   /** The window of the lookahead for a request, as a multiple of the time to its expiry. */
   window?: number;
-  /** A refresh starts only when its gain is above the waiting that it causes. */
-  gate?: boolean;
-  requestRank?: (sc: Scenario, w: Waiting, now: number, ahead: number) => number;
+  /** A refresh starts when its harm is above the waiting that it causes to requests. */
+  startTest?: "early" | "expiry";
   observe?: (view: View, dt: number) => void;
-  debug?: () => unknown;
 };
-function indexPolicy(o: IndexOptions): Policy & { debug?: () => unknown } {
+function indexPolicy(o: IndexOptions): Policy {
+  let d: Demand | undefined;
+  function best(v: View, strict: boolean) {
+    const sc = v.scenario;
+    const P = o.price();
+    const ahead = 1 / sc.slots;
+    let req = -1;
+    let reqRank = -Infinity;
+    for (let i = 0; i < v.waiting.length; i++) {
+      const w = v.waiting[i];
+      const c = sc.classes[w.cls];
+      const t = v.now - w.arrival;
+      if (strict && o.keep && value(c, t) < P * w.size) continue;
+      const span = Math.max(1e-6, o.window ? o.window * (c.E - t) : ahead);
+      const x = (value(c, t) - value(c, t + span)) / span / w.size;
+      if (x > reqRank) [req, reqRank] = [i, x];
+    }
+    let src = -1;
+    let srcRank = -Infinity;
+    for (let i = 0; i < sc.sources.length; i++) {
+      const age = v.ages[i];
+      if (age <= 0) continue;
+      const s = sc.sources[i];
+      const x = o.refreshRank(s, age, P);
+      if (x <= srcRank) continue;
+      if (strict) {
+        if (o.startTest) {
+          d ??= demand(sc, o.startTest);
+          if (s.w * age * age * 0.5 <= waitingCaused(sc, d, s.size, v.refreshesRunning + 1)) continue;
+        } else if (x <= 0) continue;
+      }
+      [src, srcRank] = [i, x];
+    }
+    return { req, reqRank, src, srcRank };
+  }
   return {
     name: o.name,
     observe: o.observe,
-    debug: o.debug,
     decide(v) {
-      const sc = v.scenario;
-      const P = o.price();
-      // The expected time to the next free slot. It is the horizon of the lookahead.
-      const meanSize = 1;
-      const ahead = meanSize / sc.slots;
-      let bestReq = -1;
-      let bestReqRank = -Infinity;
-      const rank = o.requestRank ?? requestRate;
-      for (let i = 0; i < v.waiting.length; i++) {
-        const wt = v.waiting[i];
-        const cl = sc.classes[wt.cls];
-        if (o.keep && value(cl, v.now - wt.arrival) < P * wt.size) continue;
-        const span = o.window ? o.window * (cl.E - (v.now - wt.arrival)) : ahead;
-        const x = rank(sc, wt, v.now, Math.max(span, 1e-6));
-        if (x > bestReqRank) [bestReq, bestReqRank] = [i, x];
-      }
-      let bestSrc = -1;
-      let bestSrcRank = -Infinity;
-      const load = sc.classes.reduce((a, c) => a + c.rate * c.size, 0);
-      for (let i = 0; i < sc.sources.length; i++) {
-        const age = v.ages[i];
-        if (age <= 0) continue;
-        const s = sc.sources[i];
-        if (o.gate) {
-          const short = Math.max(0, load - (sc.slots - v.refreshesRunning - 1));
-          const meanReqSize = load / sc.classes.reduce((a, c) => a + c.rate, 1e-12);
-          const meanRate = sc.classes.reduce((a, c) => a + c.rate * ((c.I * earlyLoss(c)) / c.D), 0) /
-            sc.classes.reduce((a, c) => a + c.rate, 1e-12);
-          const waiting = (meanRate * (short / meanReqSize) * s.size * s.size) / 2;
-          if (s.w * age * age * 0.5 - P * s.size <= waiting) continue;
-        }
-        const x = o.refreshRank(s, age, P);
-        if (x > bestSrcRank) [bestSrc, bestSrcRank] = [i, x];
-      }
-      if (bestReq >= 0 && (o.requestsFirst || bestSrc < 0 || bestReqRank >= bestSrcRank)) {
-        return { kind: "request", index: bestReq };
-      }
-      if (bestSrc >= 0 && bestSrcRank > 0) return { kind: "refresh", source: bestSrc };
+      const b = best(v, true);
+      if (b.req >= 0 && (o.requestsFirst || b.src < 0 || b.reqRank >= b.srcRank)) return { kind: "request", index: b.req };
+      if (b.src >= 0) return { kind: "refresh", source: b.src };
       return null;
+    },
+    candidates(v) {
+      const b = best(v, false);
+      const out: Action[] = [null];
+      if (b.req >= 0) out.push({ kind: "request", index: b.req });
+      if (b.src >= 0) out.push({ kind: "refresh", source: b.src });
+      return out;
     },
   };
 }
 
-function policies(sc: Scenario, oracle: number): Policy[] {
+function rules(sc: Scenario, oracle: number): Policy[] {
   const harm = (s: Source, age: number) => (s.w * age * age) / (2 * s.size);
-  const expiryFirst = (scn: Scenario, w: Waiting, now: number) => -(scn.classes[w.cls].E - (now - w.arrival));
-  const importanceFirst = (scn: Scenario, w: Waiting, now: number) =>
-    scn.classes[w.cls].I * 1e6 - (scn.classes[w.cls].E - (now - w.arrival));
   // A price that the policy learns. It rises while more units are worth their room than
   // the pool has slots, and it falls while slots are free.
   let learned = 1;
   const step = 0.05;
+  const price = () => oracle;
   return [
-    indexPolicy({ name: "loss rate against net rate, price from the bound", price: () => oracle, refreshRank: netRate }),
+    indexPolicy({ name: "A. loss rate against net rate", price, refreshRank: netRate }),
+    indexPolicy({ name: "B. A with the keep test", price, refreshRank: netRate, keep: true }),
+    indexPolicy({ name: "C. B, lookahead over half of the time to the expiry", price, refreshRank: netRate, keep: true, window: 0.5 }),
+    indexPolicy({ name: "D. B, lookahead over all of the time to the expiry", price, refreshRank: netRate, keep: true, window: 1 }),
+    indexPolicy({ name: "E. B, start test with the early loss rate", price, refreshRank: netRate, keep: true, startTest: "early" }),
+    indexPolicy({ name: "F. B, start test with importance / expiry", price, refreshRank: netRate, keep: true, startTest: "expiry" }),
+    indexPolicy({ name: "G. D and F together", price, refreshRank: netRate, keep: true, window: 1, startTest: "expiry" }),
     indexPolicy({
-      name: "the same, and a request must be worth the price of its room",
-      price: () => oracle,
-      refreshRank: netRate,
-      keep: true,
-    }),
-    indexPolicy({
-      name: "the same, lookahead over half of the time to the expiry",
-      price: () => oracle,
-      refreshRank: netRate,
-      keep: true,
-      window: 0.5,
-    }),
-    indexPolicy({
-      name: "the same, lookahead over all of the time to the expiry",
-      price: () => oracle,
-      refreshRank: netRate,
-      keep: true,
-      window: 1,
-    }),
-    indexPolicy({
-      name: "loss rate against net rate, with the test of gain against the waiting caused",
-      price: () => oracle,
-      refreshRank: netRate,
-      gate: true,
-    }),
-    indexPolicy({
-      name: "the same as the second rule, with a learned price",
+      name: "H. B with a learned price",
       price: () => learned,
       refreshRank: netRate,
       keep: true,
-      debug: () => learned,
       observe(v, dt) {
         let wanted = v.scenario.slots - v.free;
         for (const x of v.waiting) {
@@ -200,23 +219,60 @@ function policies(sc: Scenario, oracle: number): Policy[] {
         learned = Math.max(1e-3, learned * Math.exp((step * dt * (wanted - v.scenario.slots)) / v.scenario.slots));
       },
     }),
-    indexPolicy({ name: "requests first by loss rate, refreshes by harm", price: () => 0, refreshRank: harm, requestsFirst: true }),
-    indexPolicy({
-      name: "requests first by earliest expiry, refreshes by harm",
-      price: () => 0,
-      refreshRank: harm,
-      requestsFirst: true,
-      requestRank: expiryFirst,
-    }),
-    indexPolicy({
-      name: "requests first by importance, refreshes by harm",
-      price: () => 0,
-      refreshRank: harm,
-      requestsFirst: true,
-      requestRank: importanceFirst,
-    }),
-    indexPolicy({ name: "all by slope", price: () => 0, refreshRank: (s, age) => (s.w * age) / s.size }),
+    indexPolicy({ name: "I. requests first by loss rate, refreshes by harm", price: () => 0, refreshRank: harm, requestsFirst: true }),
+    indexPolicy({ name: "J. all by slope", price: () => 0, refreshRank: (s, age) => (s.w * age) / s.size }),
   ];
+}
+
+/** A planner that improves on the rule `make()`. */
+function rollout(label: string, make: () => Policy, price: number, horizon: number, samples: number): Policy {
+  const base = make();
+  let lastVersion = -1;
+  let lastTime = -Infinity;
+  let draw = 1;
+  return {
+    name: `Planner on ${label}`,
+    decide(v, sim) {
+      if (sim.version === lastVersion && v.now - lastTime < 0.25) return null;
+      const a0 = base.decide(v, sim);
+      const seen = new Set<string>();
+      const cands: Action[] = [];
+      for (const a of [a0, ...(base.candidates?.(v) ?? [])]) {
+        const key = JSON.stringify(a);
+        if (!seen.has(key)) {
+          seen.add(key);
+          cands.push(a);
+        }
+      }
+      let choice = a0;
+      if (cands.length > 1) {
+        // Every choice sees the same drawn arrivals.
+        const seeds = Array.from({ length: samples }, () => draw++);
+        const costs = cands.map((a) =>
+          seeds.map((seed) => {
+            const f = sim.fork(seed);
+            if (a) f.apply(a);
+            else f.hold = true;
+            f.run(make(), v.now + horizon, 0.1);
+            return f.cost + f.terminal(price);
+          }),
+        );
+        // Another choice replaces the choice of the rule only when its gain is above the noise.
+        let bestGain = 0;
+        for (let k = 1; k < cands.length; k++) {
+          const gains = costs[0].map((c, j) => c - costs[k][j]);
+          const mean = gains.reduce((x, y) => x + y, 0) / samples;
+          const variance = gains.reduce((x, y) => x + (y - mean) ** 2, 0) / (samples - 1);
+          if (mean > bestGain && mean > MARGIN * Math.sqrt(variance / samples)) [bestGain, choice] = [mean, cands[k]];
+        }
+      }
+      if (choice === null) {
+        lastVersion = sim.version;
+        lastTime = v.now;
+      }
+      return choice;
+    },
+  };
 }
 
 // ---------- the simulation ----------
@@ -232,91 +288,163 @@ function rng(seed: number): () => number {
   };
 }
 
-function simulate(sc: Scenario, policy: Policy, seed: number, horizon: number, warmup: number, tick: number): number {
-  // Each class has its own stream of arrivals, so every policy sees the same arrivals.
-  const streams = sc.classes.map((_, j) => rng(seed * 1000 + j));
-  const nextArrival = sc.classes.map((c, j) => -Math.log(1 - streams[j]()) / c.rate);
-  const waiting: Waiting[] = [];
-  const lastStart = sc.sources.map((_, i) => -((i * 7919) % 97) / 97); // spread the first ages
-  const running: { end: number; source: number; start: number }[] = [];
-  const refreshing = sc.sources.map(() => false);
-  let free = sc.slots;
-  let now = 0;
-  let cost = 0;
-  const view = (): View => ({
-    now,
-    free,
-    scenario: sc,
-    waiting,
-    ages: sc.sources.map((_, i) => (refreshing[i] ? -1 : now - lastStart[i])),
-    refreshesRunning: running.reduce((a, r) => a + (r.source >= 0 ? 1 : 0), 0),
-  });
-  while (now < horizon) {
-    // The next event: an arrival, the end of a call, or a tick.
-    let next = now + tick;
-    for (const t of nextArrival) next = Math.min(next, t);
-    for (const r of running) next = Math.min(next, r.end);
-    next = Math.min(next, horizon);
-    const from = Math.max(now, warmup);
+class Sim {
+  now = 0;
+  cost = 0;
+  /** Changes when a request arrives or a call starts or ends. */
+  version = 0;
+  /** Skip all decisions until a request arrives or a call ends. */
+  hold = false;
+  free: number;
+  waiting: Waiting[] = [];
+  running: Run[] = [];
+  lastStart: number[];
+  refreshing: boolean[];
+  nextArrival: number[];
+  private streams: (() => number)[];
+
+  readonly sc: Scenario;
+  readonly warmup: number;
+
+  constructor(sc: Scenario, seed: number, warmup: number) {
+    this.sc = sc;
+    this.warmup = warmup;
+    // Each class has its own stream of arrivals, so every rule sees the same arrivals.
+    this.streams = sc.classes.map((_, j) => rng(seed * 1000 + j));
+    this.nextArrival = sc.classes.map((c, j) => -Math.log(1 - this.streams[j]()) / c.rate);
+    this.lastStart = sc.sources.map((_, i) => -((i * 7919) % 97) / 97); // spread the first ages
+    this.refreshing = sc.sources.map(() => false);
+    this.free = sc.slots;
+  }
+
+  /** A copy of the present state with new random arrivals. Its cost starts at zero. */
+  fork(seed: number): Sim {
+    const f = new Sim(this.sc, 7_000_000 + seed, -Infinity);
+    f.now = this.now;
+    f.free = this.free;
+    f.waiting = this.waiting.slice();
+    f.running = this.running.map((r) => ({ ...r }));
+    f.lastStart = this.lastStart.slice();
+    f.refreshing = this.refreshing.slice();
+    f.nextArrival = f.nextArrival.map((t) => this.now + t);
+    return f;
+  }
+
+  view(): View {
+    let refreshesRunning = 0;
+    for (const r of this.running) if (r.source >= 0) refreshesRunning++;
+    return {
+      now: this.now,
+      free: this.free,
+      scenario: this.sc,
+      waiting: this.waiting,
+      ages: this.sc.sources.map((_, i) => (this.refreshing[i] ? -1 : this.now - this.lastStart[i])),
+      refreshesRunning,
+    };
+  }
+
+  apply(act: NonNullable<Action>): void {
+    if (act.kind === "request") {
+      const w = this.waiting[act.index];
+      const c = this.sc.classes[w.cls];
+      if (this.now > this.warmup) this.cost += c.I - value(c, this.now - w.arrival);
+      this.waiting.splice(act.index, 1);
+      this.running.push({ end: this.now + w.size, source: -1, start: this.now });
+    } else {
+      this.refreshing[act.source] = true;
+      this.running.push({ end: this.now + this.sc.sources[act.source].size, source: act.source, start: this.now });
+    }
+    this.free--;
+    this.version++;
+  }
+
+  /** Moves to the next event: an arrival, the end of a call, or a tick. */
+  advance(tick: number, horizon: number): number {
+    const sc = this.sc;
+    let next = Math.min(this.now + tick, horizon);
+    for (const t of this.nextArrival) next = Math.min(next, t);
+    for (const r of this.running) next = Math.min(next, r.end);
+    const from = Math.max(this.now, this.warmup);
     if (next > from) {
       for (let i = 0; i < sc.sources.length; i++) {
-        const a0 = from - lastStart[i];
-        const a1 = next - lastStart[i];
-        cost += (sc.sources[i].w * (a1 * a1 - a0 * a0)) / 2;
+        const a0 = from - this.lastStart[i];
+        const a1 = next - this.lastStart[i];
+        this.cost += (sc.sources[i].w * (a1 * a1 - a0 * a0)) / 2;
       }
     }
-    const dt = next - now;
-    now = next;
-    for (let k = running.length - 1; k >= 0; k--) {
-      if (running[k].end <= now) {
-        const r = running[k];
-        if (r.source >= 0) {
-          // The new data is as old as the start of its call.
-          lastStart[r.source] = r.start;
-          refreshing[r.source] = false;
-        }
-        running.splice(k, 1);
-        free++;
+    const dt = next - this.now;
+    this.now = next;
+    for (let k = this.running.length - 1; k >= 0; k--) {
+      const r = this.running[k];
+      if (r.end > this.now) continue;
+      if (r.source >= 0) {
+        this.lastStart[r.source] = r.start; // the new data is as old as the start of its call
+        this.refreshing[r.source] = false;
       }
+      this.running.splice(k, 1);
+      this.free++;
+      this.version++;
+      this.hold = false;
     }
     for (let j = 0; j < sc.classes.length; j++) {
-      while (nextArrival[j] <= now) {
-        waiting.push({ cls: j, arrival: nextArrival[j], size: sc.classes[j].size });
-        nextArrival[j] += -Math.log(1 - streams[j]()) / sc.classes[j].rate;
+      while (this.nextArrival[j] <= this.now) {
+        this.waiting.push({ cls: j, arrival: this.nextArrival[j], size: sc.classes[j].size });
+        this.nextArrival[j] += -Math.log(1 - this.streams[j]()) / sc.classes[j].rate;
+        this.version++;
+        this.hold = false;
       }
     }
-    for (let k = waiting.length - 1; k >= 0; k--) {
-      const c = sc.classes[waiting[k].cls];
-      if (now - waiting[k].arrival >= c.E) {
-        if (now > warmup) cost += c.I;
-        waiting.splice(k, 1);
+    for (let k = this.waiting.length - 1; k >= 0; k--) {
+      const c = sc.classes[this.waiting[k].cls];
+      if (this.now - this.waiting[k].arrival >= c.E) {
+        if (this.now > this.warmup) this.cost += c.I;
+        this.waiting.splice(k, 1);
       }
     }
-    policy.observe?.(view(), dt);
-    while (free > 0) {
-      const act = policy.decide(view());
-      if (!act) break;
-      if (act.kind === "request") {
-        const w = waiting[act.index];
-        const c = sc.classes[w.cls];
-        if (now > warmup) cost += c.I - value(c, now - w.arrival);
-        waiting.splice(act.index, 1);
-        running.push({ end: now + w.size, source: -1, start: now });
-      } else {
-        refreshing[act.source] = true;
-        running.push({ end: now + sc.sources[act.source].size, source: act.source, start: now });
+    return dt;
+  }
+
+  run(policy: Policy, horizon: number, tick: number): void {
+    while (this.now < horizon) {
+      const dt = this.advance(tick, horizon);
+      policy.observe?.(this.view(), dt);
+      while (this.free > 0 && !this.hold) {
+        const act = policy.decide(this.view(), this);
+        if (!act) break;
+        this.apply(act);
       }
-      free--;
     }
   }
-  return cost / (horizon - warmup);
+
+  /** The cost that the state at the end of a short run still causes, against a fresh state.
+   * For a source it is the relative value of its age, when the source is refreshed at
+   * its best period for the price. */
+  terminal(price: number): number {
+    let total = 0;
+    for (let i = 0; i < this.sc.sources.length; i++) {
+      const s = this.sc.sources[i];
+      const age = this.now - this.lastStart[i];
+      const period = Math.sqrt((2 * price * s.size) / s.w);
+      total += age < period ? s.w * (period * age - (age * age) / 2) : s.w * ((period * period) / 2 + (age - period));
+    }
+    for (const w of this.waiting) {
+      const c = this.sc.classes[w.cls];
+      total += c.I - value(c, this.now - w.arrival);
+    }
+    return total;
+  }
 }
 
 // ---------- scenarios ----------
 
-const chat = (rate: number): RequestClass => ({ name: "chat", rate, I: 10, D: 1, E: 4, r: 0.2, size: 0.5 });
-const batch = (rate: number): RequestClass => ({ name: "batch", rate, I: 4, D: 10, E: 40, r: 0.2, size: 2 });
-const report = (rate: number): RequestClass => ({ name: "report", rate, I: 20, D: 20, E: 60, r: 0.2, size: 4 });
+type Mix = (rate: number) => RequestClass;
+const chat: Mix = (rate) => ({ name: "chat", rate, I: 10, D: 1, E: 4, r: 0.2, size: 0.5 });
+const batch: Mix = (rate) => ({ name: "batch", rate, I: 4, D: 10, E: 40, r: 0.2, size: 2 });
+const report: Mix = (rate) => ({ name: "report", rate, I: 20, D: 20, E: 60, r: 0.2, size: 4 });
+// The same classes with an expiry that is a few call times away.
+const chatShort: Mix = (rate) => ({ name: "chat", rate, I: 10, D: 0.5, E: 1.5, r: 0.2, size: 0.5 });
+const batchShort: Mix = (rate) => ({ name: "batch", rate, I: 4, D: 3, E: 8, r: 0.2, size: 2 });
+const reportShort: Mix = (rate) => ({ name: "report", rate, I: 20, D: 6, E: 14, r: 0.2, size: 4 });
 
 /** Sources with weights from 0.01 to 1 and sizes from 0.5 to 4. */
 function sources(count: number): Source[] {
@@ -327,25 +455,42 @@ function sources(count: number): Source[] {
 }
 
 /** `load` is the room that the requests need, as a fraction of the slots. */
-function scenario(slots: number, load: number, sourcesForEachSlot: number): Scenario {
+function scenario(slots: number, load: number, sourcesForEachSlot: number, short = false): Scenario {
   const room = slots * load;
+  const [a, b, c] = short ? [chatShort, batchShort, reportShort] : [chat, batch, report];
   // Half of the room for chat, three tenths for batch, two tenths for reports.
   return {
-    name: `${slots} slots, request load ${load}, ${sourcesForEachSlot * slots} sources`,
+    name: `${slots} slots, request load ${load}, ${sourcesForEachSlot * slots} sources${short ? ", short expiries" : ""}`,
     slots,
-    classes: [chat((room * 0.5) / 0.5), batch((room * 0.3) / 2), report((room * 0.2) / 4)],
+    classes: [a((room * 0.5) / 0.5), b((room * 0.3) / 2), c((room * 0.2) / 4)],
     sources: sources(sourcesForEachSlot * slots),
   };
 }
 
-const SCENARIOS: Scenario[] = [];
-for (const slots of [2, 8, 32]) {
-  for (const load of [0.3, 0.6, 0.9, 1.2]) SCENARIOS.push(scenario(slots, load, 4));
-}
-SCENARIOS.push(scenario(8, 0.6, 1), scenario(8, 0.6, 16));
+const MARGIN = Number(process.env.MARGIN ?? 1);
+const HORIZON = Number(process.env.HORIZON ?? 25);
+const SAMPLES = Number(process.env.SAMPLES ?? 12);
+const args = process.argv.slice(2);
+const withPlanner = args.includes("--rollout");
+const only = args.filter((a) => !a.startsWith("--"));
 
-const only = process.argv.slice(2);
-const seeds = [1, 2, 3];
+const SCENARIOS: Scenario[] = [];
+if (withPlanner) {
+  for (const short of [false, true]) {
+    for (const load of [0.6, 1.2]) SCENARIOS.push(scenario(2, load, 4, short));
+  }
+} else {
+  for (const slots of [2, 8, 32]) {
+    for (const load of [0.3, 0.6, 0.9, 1.2]) SCENARIOS.push(scenario(slots, load, 4));
+  }
+  SCENARIOS.push(scenario(8, 0.6, 1), scenario(8, 0.6, 16));
+  for (const slots of [2, 4, 8]) {
+    for (const load of [0.6, 1.2]) SCENARIOS.push(scenario(slots, load, 4, true));
+  }
+}
+
+const seeds = withPlanner ? [1, 2] : [1, 2, 3];
+const [horizon, warmup] = withPlanner ? [900, 150] : [5000, 1000];
 for (const sc of SCENARIOS) {
   if (only.length > 0 && !only.some((o) => sc.name.includes(o))) continue;
   const b = bound(sc);
@@ -353,13 +498,25 @@ for (const sc of SCENARIOS) {
   console.log(`price from the bound=${b.price.toFixed(3)} lower bound=${b.cost.toFixed(3)}\n`);
   console.log("| Rule | Cost | Above the bound | Spread of the seeds |");
   console.log("| --- | --- | --- | --- |");
-  const names = policies(sc, b.price).map((p) => p.name);
-  for (let k = 0; k < names.length; k++) {
-    const runs = seeds.map((seed) => simulate(sc, policies(sc, b.price)[k], seed, 6000, 1000, 0.05));
+  const count = rules(sc, b.price).length;
+  const makers: (() => Policy)[] = [];
+  for (let k = 0; k < count; k++) makers.push(() => rules(sc, b.price)[k]);
+  if (withPlanner) {
+    // Keep rules A, B, E and I, and add a planner on B and on E.
+    const keepRules = [0, 1, 4, 8].map((k) => makers[k]);
+    makers.length = 0;
+    makers.push(...keepRules, () => rollout("B", keepRules[1], b.price, HORIZON, SAMPLES), () => rollout("E", keepRules[2], b.price, HORIZON, SAMPLES));
+  }
+  for (const make of makers) {
+    const runs = seeds.map((seed) => {
+      const sim = new Sim(sc, seed, warmup);
+      sim.run(make(), horizon, 0.05);
+      return sim.cost / (horizon - warmup);
+    });
     const mean = runs.reduce((a, x) => a + x, 0) / runs.length;
     const spread = (Math.max(...runs) - Math.min(...runs)) / mean;
     console.log(
-      `| ${names[k]} | ${mean.toFixed(3)} | ${(100 * (mean / b.cost - 1)).toFixed(1)}% | ${(100 * spread).toFixed(1)}% |`,
+      `| ${make().name} | ${mean.toFixed(3)} | ${(100 * (mean / b.cost - 1)).toFixed(1)}% | ${(100 * spread).toFixed(1)}% |`,
     );
   }
   console.log("");
