@@ -915,34 +915,6 @@ What the literature does:
 None of these separates overload from catch-up after an outage, except
 the last. CoDel sheds for as long as the backlog lasts.
 
-### A direction, not decided
-
-1. On-time work runs first, in due-time order.
-2. Late work that is kept gets a guaranteed share, plus spare room.
-3. That share replaces the importance floor. Importance orders the late
-   work inside it.
-4. Each priority states what lateness means: an expiry, or keep.
-5. Shedding acts on the backlog trend for each importance level. A floor
-   limits what shedding can take.
-
-Known weaknesses: a cliff at the due time; on-time work of low
-importance runs before late work of high importance; a third field on
-the priority.
-
-Decisions that this direction leaves open:
-
-- The order inside the late share. One option: importance, then lateness
-  divided by tolerance.
-- One late share, or one for each importance level.
-- Where "late" starts: at the due time, or when the work can no longer
-  finish in time.
-- Whether work that will probably fail again leaves the head. This can
-  belong to the retry design.
-- Whether feedback sets the size of the on-time set, as in Adaptive
-  Earliest Deadline.
-- Fairness between tenants. Amazon also moves the excess work of one
-  customer to a separate queue. The sketch has no such rule.
-
 ### A goal: rank refreshes by weighted staleness
 
 A cache refresh or a data sync is the periodic work that uses most of a
@@ -1232,9 +1204,7 @@ nothing?"
 - **The expiry belongs to the unit of work,** and it counts from the
   reference time. A retry keeps it. This differs from a timeout, which
   is how long one attempt waits.
-- **Work then has three states:** on time, late, and expired. The
-  on-time and late split of "A direction, not decided" is the same
-  split.
+- **Work then has three states:** on time, late, and expired.
 - **A write that must happen has no expiry.**
 - **An instance of a refresh expires when the next one replaces it.** The
   need does not expire: the next instance carries the older reference
@@ -1744,3 +1714,11 @@ divides by size.
     the ideal model must still state. The simpler scheduler and its
     measurement against the ideal model are not designed yet. See "The
     plan: an ideal model, then a simpler scheduler".
+15. **Fairness between tenants.** The sketch has no rule for it. Amazon
+    moves the excess work of one customer to a separate queue.
+16. **An earlier candidate for the simpler scheduler.** On-time work runs
+    first, in due-time order. Late work that is kept gets a guaranteed
+    share, plus spare room. This has a cliff at the due time, and
+    on-time work of low importance runs before late work of high
+    importance. The ideal model has neither weakness, so the simulation
+    can measure what these weaknesses cost.
