@@ -3,6 +3,8 @@
 - **Task A:** add a start test for a refresh.
 - **Task B:** test the token bid and the blend in a simulation that has
   a token bucket.
+- **Task C:** build cheaper structures for the choice of the next job,
+  and benchmark them.
 
 The tasks are independent. Do Task A first, because it is smaller.
 
@@ -324,7 +326,135 @@ so where it applies.
      reference?
 - What the simulation does not model.
 
-## Rules for both tasks
+## Task C: cheaper structures for the choice of the next job
+
+Now a decision scores every ready job, because every score moves with
+time. Two changes make most scores constant or ordered, so that a
+decision reads only a few jobs. Build them, prove that they choose the
+same job as a full scan, and measure the time.
+
+### Change 1: a request with a ramp ranks by its present slope
+
+For a request with `D < E`, replace the lookahead by the slope of the
+value function at the age of the predicted delivery
+(`age = now + size − ref`):
+
+- Before `D`: `I × f ÷ D ÷ size`, with `f = r × D ÷ (E − D + r × D)`.
+- From `D` to `E`: `I × (1 − f) ÷ (E − D) ÷ size`.
+
+So a request has two scores in its life, and both are constants. The
+second is the higher one. A request with `D = E` (a cliff) keeps the
+present lookahead.
+
+Put this rank behind a switch. All structures below use it.
+
+### Change 2: the structures
+
+Write three selectors with one interface: add a job, remove a job, and
+"give the best job at `now`". Use one fixed order for ties in all
+three: the older `ref` first, then the lower `id`.
+
+- **F: full scan.** The present behavior with the rank of Change 1.
+  It is the reference.
+- **Q: queues for each class.** A class is a set of requests with equal
+  `I`, `D`, `E`, `r`, `cliff_f` and `size`.
+  - Each class has two queues, "before due" and "after due", each in
+    the order of `ref`. Each queue has one constant score.
+  - Before a decision, move requests from the head of the first queue
+    to the second while their due time has passed. The oldest passes
+    first, so only the head needs a check.
+  - Remove expired requests from the head of the second queue in the
+    same way.
+  - A class of cliffs has one queue. Its score rises with age, so the
+    head has the highest score. Score the head at each decision.
+  - A decision compares the heads of the queues.
+- **H: two heaps.** For requests whose fields differ from one request
+  to the next.
+  - A heap by score holds the ready requests with `D < E`.
+  - A heap by absolute time holds one event for each request: "due" at
+    `ref + D − size`, and then "expiry" at `ref + E − size`. Add the
+    expiry event when the due event fires.
+  - Before a decision, apply every event whose time has passed: a
+    "due" event gives the request its second score, and an "expiry"
+    event removes it.
+  - Requests with `D = E` do not fit a heap. Keep them in class queues
+    as in Q.
+
+Refreshes, in Q and in H:
+
+- A group is a set of sources with equal `K ÷ C²`, equal `size`, and
+  the same kind (`D = 0`, or `D > 0` with one period).
+- Keep each group in the order of `ref`. The score rises with age, so
+  the source with the oldest `ref` has the highest score in its group.
+  Score the head at each decision.
+- Also write a variant that scores every source and keeps no groups.
+
+The keep test of Task A, if it is present:
+
+- Check it when a request becomes the best choice.
+- In Q, requests of one class fail it in the order of `ref`. Keep a
+  position in each queue: the oldest request that still passes.
+- In H, move a request that fails to a side list. Return the side list
+  to the heap when the price falls.
+
+### Check 1: the same choice as the full scan
+
+- Write a property test with random jobs, random times and random
+  starts and removals. At each decision, Q and H must return the same
+  job as F.
+- Run it for requests with fixed classes (F against Q and H), and for
+  requests with random fields (F against H).
+- Include a job exactly at its due time and exactly at its expiry, and
+  two jobs with equal scores.
+- Report each case that differs. Do not weaken the test to pass.
+
+### Check 2: what Change 1 costs in the policy
+
+Change 1 alters the rank, so it can alter the cost of the policy.
+
+- In the simulation, compare the rank with the lookahead and the rank
+  by the slope, each with and without the keep test of Task A.
+- Use the scenarios of Task A, and add scenarios with expiries a few
+  call times away.
+- Expected, from a TypeScript simulation: with the keep test, the two
+  ranks are within 1 percent of the cost. Without the keep test, the
+  slope can be worse where expiries are short.
+
+### Check 3: the benchmark
+
+Measure the time of one decision and of one add, for F, Q and H.
+
+- **Ready requests:** 10, 100, 1 000, 10 000 and 100 000.
+- **Classes:** 4, 32 and 256, and for H also random fields for each
+  request.
+- **Sources:** 100 and 10 000, in 4 groups and in 256 groups, and with
+  no groups.
+- **Mix of work:** a steady state in which each decision starts one
+  job and one job arrives, so that the count stays constant.
+- **Counts.** Also report the count of score evaluations and of `exp`
+  calls for each decision. Python overhead can hide the difference in
+  time, and the counts do not depend on the language.
+
+Rules for the timing:
+
+- Use `time.perf_counter_ns`. Run a warm-up, then at least 5 runs of
+  at least 10 000 decisions each. Report the median and the spread of
+  the runs.
+- Build the jobs before the timed part. Do not time the creation of
+  `Job` objects.
+- Report the Python version and the machine.
+- Report the memory of each structure at 100 000 requests.
+
+### Report
+
+- The result of Check 1, with the count of decisions that it compared.
+- The table of Check 2.
+- One table for Check 3: time for each decision, score evaluations for
+  each decision, and time for each add, for each structure and size.
+- The count of ready requests above which Q and H are faster than F.
+- Each case in which a structure is not exact, and why.
+
+## Rules for all tasks
 
 - Do not tune a formula until a test passes. Report a result that does
   not agree with this file.
