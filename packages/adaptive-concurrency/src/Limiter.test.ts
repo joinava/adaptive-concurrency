@@ -630,6 +630,55 @@ describe("Limiter (default SemaphoreStrategy)", () => {
     });
   });
 
+  describe("release does not wait for the backlog", () => {
+    for (const release of [
+      "releaseAndRecordSuccess",
+      "releaseAndIgnore",
+      "releaseAndRecordDropped",
+    ] as const) {
+      it(`${release} settles while a waiter's retry is still running`, async () => {
+        const inner = new SemaphoreStrategy(1);
+        const gate = Promise.withResolvers<void>();
+        let retries = 0;
+        const limiter = new Limiter<string>({
+          limit: new FixedLimit(1),
+          acquireStrategy: {
+            async tryReserveAllotment(context) {
+              const reservation = inner.tryReserveAllotment();
+              if (reservation && context === "waiter") {
+                retries++;
+                await gate.promise;
+              }
+              return reservation;
+            },
+            onAllotmentReleased: () => inner.onAllotmentReleased(),
+          },
+          allotmentUnavailableStrategy: new BlockingBacklogRejection({
+            backlogSize: 10,
+            backlogTimeout: 1_000,
+            queue: new LinkedWaiterQueue(),
+            enqueueOptions: { direction: "back" },
+          }),
+        });
+
+        const first = await acquireOk(limiter, { context: "first" });
+        const waiter = acquireOk(limiter, { context: "waiter" });
+        await new Promise((resolve) => setImmediate(resolve));
+
+        let released = false;
+        void first[release]().then(() => {
+          released = true;
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(retries, 1, "the release still starts the retry");
+        assert.equal(released, true, "the release waited for the retry");
+
+        gate.resolve();
+        await (await waiter).releaseAndIgnore();
+      });
+    }
+  });
+
   describe("abort signal", () => {
     it("rejects with the abort reason when signal is already aborted before acquire", async () => {
       const limiter = new Limiter<void>({ limit: new FixedLimit(10) });

@@ -56,7 +56,8 @@ export type PartitionConfig = {
  * 1 gives 1/0/0, a limit of 2 gives 1/1/0, and a limit of 5 gives 3/1/1. At a
  * global limit of 0, every share is 0, so nothing is admitted at saturation.
  *
- * Admission policy:
+ * Admission policy (`globalInflight` counts committed inflight and speculative
+ * reservations in all partitions, including `unknown`):
  * - If `globalInflight < globalLimit`, admission is controlled by partition
  *   burst policy:
  *   - `unbounded` (default): always admit while global slack exists.
@@ -197,8 +198,9 @@ export class PartitionedStrategy<
    * (or any other observable side effect). Returns an
    * {@link AllotmentReservation} on success (caller must resolve it via
    * `commit()` or `cancel()`); returns `undefined` if no slot is available.
-   * Reserved slots count against admission for concurrent acquires, so the
-   * partition never over-admits during the speculative window.
+   * Reserved slots count against both the global limit and the partition's
+   * limit for concurrent acquires, so neither over-admits during the
+   * speculative window.
    */
   tryReserveAllotment(
     context: ContextT,
@@ -206,7 +208,10 @@ export class PartitionedStrategy<
   ): AllotmentReservation | undefined {
     const partition = this.resolvePartition(context);
 
-    return state.inflight >= state.limit
+    // Not `state.inflight`, which counts only committed allotments. Acquires
+    // that overlap would each see the slots that the others reserved as free,
+    // and could together pass the limit.
+    return this.totalOccupied() >= state.limit
       ? partition.tryReserveAtSaturation()
       : partition.tryReserveWithinBurst();
   }
@@ -244,6 +249,14 @@ export class PartitionedStrategy<
       isLimitAtGlobalSaturationExceeded:
         partition.isLimitAtGlobalSaturationExceeded,
     };
+  }
+
+  /** Occupied slots (committed and reserved) across all partitions. */
+  private totalOccupied(): number {
+    return this.orderedPartitions.reduce(
+      (sum, partition) => sum + partition.occupied,
+      this.unknownPartition.occupied,
+    );
   }
 
   private resolvePartition(context: ContextT) {
@@ -430,7 +443,7 @@ class Partition<PartitionName extends string = string> {
    * Used for admission decisions so the partition never over-admits while
    * speculative reservations are pending.
    */
-  private get occupied(): number {
+  get occupied(): number {
     return this._inflight + this._reserved;
   }
 

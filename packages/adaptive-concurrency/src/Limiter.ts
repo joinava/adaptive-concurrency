@@ -601,13 +601,21 @@ export class Limiter<
     const overlappedAnotherFailure =
       this.failedAttempts !== failedAttemptsAtStart;
     this.failedAttempts++;
-    if (overlappedAnotherFailure && this.rejectionStrategy) {
-      // Not awaited, so this attempt's caller does not wait for a drain. The
-      // call's synchronous part still runs now, so a drain in progress sees
-      // the notice before this attempt's result reaches it.
-      const rejectionStrategy = this.rejectionStrategy;
-      void fireAndForget(() => rejectionStrategy.onAllotmentReleased());
+    if (overlappedAnotherFailure) {
+      // The synchronous part runs now, so a drain in progress sees the notice
+      // before this attempt's result reaches it.
+      this.notifyAllotmentReleased();
     }
+  }
+
+  /**
+   * Tells the rejection strategy that capacity may be free. Not awaited: a
+   * blocking strategy retries its waiters one after another, and each retry can
+   * wait on a network call. A caller that is done with its allotment must not
+   * wait for that. The call's synchronous part still runs now.
+   */
+  private notifyAllotmentReleased(): void {
+    void fireAndForget(() => this.rejectionStrategy?.onAllotmentReleased());
   }
 
   private async attemptAcquire(
@@ -732,9 +740,7 @@ export class Limiter<
             }
           }
         } catch {}
-        try {
-          await this.rejectionStrategy?.onAllotmentReleased();
-        } catch {}
+        this.notifyAllotmentReleased();
 
         // Needed because some limit implementations could keep the limit at 0
         // even after a successful sample (e.g., a GradientLimit where the
@@ -761,9 +767,7 @@ export class Limiter<
         try {
           await this.acquireStrategy.onAllotmentReleased(ctx);
         } catch {}
-        try {
-          await this.rejectionStrategy?.onAllotmentReleased();
-        } catch {}
+        this.notifyAllotmentReleased();
       },
       releaseAndRecordDropped: async (weight?: number) => {
         if (releaseStarted) return;
@@ -800,9 +804,7 @@ export class Limiter<
             weight,
           );
         } catch {}
-        try {
-          await this.rejectionStrategy?.onAllotmentReleased();
-        } catch {}
+        this.notifyAllotmentReleased();
       },
     };
   }
