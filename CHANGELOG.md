@@ -38,7 +38,7 @@ Pairs with `@adaptive-concurrency/redis` 0.4.0 and `@adaptive-concurrency/http`
   `{ ok: true, value }`, or `acquire()`'s `{ ok: false, error }` when the
   limiter gave no allotment and `fn` did not run. If `acquire()` rejects, for
   example after an abort, they reject too. `QuotaNotAvailable` is removed.
-- `@zingage/errors` (^1.1.0) is a new peer dependency.
+- `@zingage/errors` (^2.0.0) is a new peer dependency.
 - `PartitionedStrategy` splits the global limit among partitions by the
   largest-remainder method. Each partition gets the floor of
   `globalLimit * percent`, and the leftover slots go to the largest fractional

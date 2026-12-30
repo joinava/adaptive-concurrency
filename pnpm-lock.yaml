@@ -29,8 +29,8 @@ importers:
         specifier: ^25.5.0
         version: 25.5.2
       '@zingage/errors':
-        specifier: ^1.1.0
-        version: 1.1.0
+        specifier: ^2.0.0
+        version: 2.2.1
       fast-check:
         specifier: ^4.11.1
         version: 4.11.1
@@ -257,8 +257,8 @@ packages:
   '@types/node@25.5.2':
     resolution: {integrity: sha512-tO4ZIRKNC+MDWV4qKVZe3Ql/woTnmHDr5JD8UI5hn2pwBrHEwOEMZK7WlNb5RKB6EoJ02gwmQS9OrjuFnZYdpg==}
 
-  '@zingage/errors@1.1.0':
-    resolution: {integrity: sha512-RJkhoehJ7PN2RdMiUG173WirEzrBgOs4GVwOhVeuxKKuGh9C3aCqf2HZ+uNDVKbxqmW5ufeitSKipEWIAVxDtA==}
+  '@zingage/errors@2.2.1':
+    resolution: {integrity: sha512-wUl+8V5PHvkbldS65q8o2YHzWzhj7nD+hbqtlZV0juuZBu32LzXZAI30RLQyV76JrU+TTmmQD0ojeclGM2yzGg==}
 
   cluster-key-slot@1.1.1:
     resolution: {integrity: sha512-rwHwUfXL40Chm1r08yrhU3qpUvdVlgkKNeyeGPOxnW8/SyVDvgRaed/Uz54AqWNaTCAThlj6QAs3TZcKI0xDEw==}
@@ -500,7 +500,7 @@ snapshots:
     dependencies:
       undici-types: 7.18.2
 
-  '@zingage/errors@1.1.0':
+  '@zingage/errors@2.2.1':
     dependencies:
       es-toolkit: 1.47.1
       type-fest: 5.8.0
@@ -640,7 +640,7 @@ snapshots:
     dependencies:
       safe-stable-stringify: 2.5.0
       tagged-tag: 1.0.0
-      type-fest: 5.5.0
+      type-fest: 5.8.0
 
   type-party@0.7.3:
     dependencies:
