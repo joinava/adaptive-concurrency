@@ -9,7 +9,7 @@ The package is pre-1.0, so a minor version bump can contain breaking changes.
 
 Releases before 0.14.0 have no entries; see the git history.
 
-## [0.15.0] - Unreleased
+## [0.15.0] - 2026-12-30
 
 Pairs with `@adaptive-concurrency/redis` 0.4.0 and `@adaptive-concurrency/http`
 0.3.0.
