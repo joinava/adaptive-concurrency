@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import fc from "fast-check";
-import { AllotmentReservation } from "../../AllotmentReservation.js";
+import type { AllotmentReservation } from "../../AllotmentReservation.js";
 import { FixedLimit } from "../../limit/FixedLimit.js";
 import { Limiter } from "../../Limiter.js";
 import { LinkedWaiterQueue } from "../../utils/LinkedWaiterQueue.js";
@@ -11,11 +11,20 @@ import {
   type PartitionConfig,
 } from "./PartitionedStrategy.js";
 
-type Name = "a" | "b" | "c";
-/** `unknown` is not configured, so it resolves to the unknown partition. */
-type Context = { partition: Name | "unknown" };
-
 const NAMES = ["a", "b", "c"] as const;
+type Name = (typeof NAMES)[number];
+
+/** `unknown` is not configured, so it resolves to the unknown partition. */
+const CONTEXT_NAMES = [...NAMES, "unknown"] as const;
+type ContextName = (typeof CONTEXT_NAMES)[number];
+type Context = { partition: ContextName };
+
+/** Percents are whole tenths, so the test can compute shares exactly. */
+type PartitionSpec = {
+  tenths: number;
+  burstMode: PartitionConfig["burstMode"];
+};
+type PartitionSpecs = Record<Name, PartitionSpec>;
 
 const burstMode: fc.Arbitrary<PartitionConfig["burstMode"]> = fc.oneof(
   fc.constant({ kind: "unbounded" as const }),
@@ -26,59 +35,82 @@ const burstMode: fc.Arbitrary<PartitionConfig["burstMode"]> = fc.oneof(
   })),
 );
 
-/** Three partitions whose percents sum to at most 1. */
-const partitions = (minTenths: number) =>
-  fc
-    .tuple(
-      fc.integer({ min: minTenths, max: 6 }),
-      fc.integer({ min: minTenths, max: 2 }),
-      fc.integer({ min: minTenths, max: 2 }),
+/**
+ * Three partitions whose percents sum to at most 1.
+ *
+ * Not generated: percents that are not whole tenths, percents that sum to more
+ * than 1, and other partition counts. `PartitionedStrategy.test.ts` has
+ * examples for the split of the limit.
+ */
+const partitionSpecs = (minTenths: number): fc.Arbitrary<PartitionSpecs> => {
+  const spec = (maxTenths: number): fc.Arbitrary<PartitionSpec> =>
+    fc.record({
+      tenths: fc.integer({ min: minTenths, max: maxTenths }),
       burstMode,
-      burstMode,
-      burstMode,
-    )
-    .map(
-      ([a, b, c, burstA, burstB, burstC]): Record<Name, PartitionConfig> => ({
-        a: { percent: a / 10, burstMode: burstA },
-        b: { percent: b / 10, burstMode: burstB },
-        c: { percent: c / 10, burstMode: burstC },
-      }),
-    );
+    });
+  return fc.record({ a: spec(6), b: spec(2), c: spec(2) });
+};
 
-const partitionName = fc.constantFrom(...NAMES, "unknown" as const);
-
-function makeStrategy(
-  configs: Record<Name, PartitionConfig>,
-  initialLimit: number,
-) {
+function makeStrategy(specs: PartitionSpecs, initialLimit: number) {
+  const config = ({ tenths, burstMode }: PartitionSpec): PartitionConfig => ({
+    percent: tenths / 10,
+    burstMode,
+  });
   return new PartitionedStrategy<Context, Name>({
     initialLimit,
-    partitions: configs,
+    partitions: {
+      a: config(specs.a),
+      b: config(specs.b),
+      c: config(specs.c),
+    },
     partitionResolver: ({ partition }) =>
       partition === "unknown" ? undefined : partition,
   });
 }
 
-const shareOf = (
-  strategy: PartitionedStrategy<Context, Name>,
-  name: Context["partition"],
-) =>
-  name === "unknown" ? 0 : strategy.getPartition(name)!.limitAtGlobalSaturation;
+/**
+ * The guaranteed share of each partition, from the documented rule (largest
+ * remainder; a tie goes to the earlier partition). It uses whole numbers and
+ * does not read the strategy, so a wrong share there fails the properties.
+ */
+function expectedShares(
+  specs: PartitionSpecs,
+  limit: number,
+): Record<ContextName, number> {
+  const quotas = NAMES.map((name) => limit * specs[name].tenths);
+  const whole = quotas.map((quota) => Math.floor(quota / 10));
+  const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
+  const leftover = Math.floor(sum(quotas) / 10) - sum(whole);
+  const share = (index: number) => {
+    const remainder = quotas[index]! % 10;
+    const ahead = quotas.filter(
+      (quota, other) =>
+        quota % 10 > remainder || (quota % 10 === remainder && other < index),
+    ).length;
+    return whole[index]! + (ahead < leftover ? 1 : 0);
+  };
+  return { a: share(0), b: share(1), c: share(2), unknown: 0 };
+}
 
 describe("PartitionedStrategy limit enforcement (properties)", () => {
   /**
-   * The rule: an admission may pass the global limit only when it leaves its
-   * partition within that partition's guaranteed share. The test counts slots
-   * itself, and gives the strategy the state that `Limiter` gives it, where
-   * `inflight` leaves out reservations that are not yet committed.
+   * Two rules:
+   *
+   * - An admission may pass the global limit only when it leaves its partition
+   *   within that partition's guaranteed share.
+   * - A partition below its guaranteed share is never refused.
+   *
+   * The test counts slots itself, and gives the strategy the state that
+   * `Limiter` gives it, where `inflight` leaves out reservations that are not
+   * yet committed.
    */
-  it("passes the global limit only to give a partition its share", () => {
+  it("passes the global limit only, and always, to give a partition its share", () => {
     const command = fc.oneof(
       {
         weight: 4,
         arbitrary: fc.record({
           kind: fc.constant("reserve" as const),
-          partition: partitionName,
+          partition: fc.constantFrom(...CONTEXT_NAMES),
         }),
       },
       {
@@ -103,19 +135,19 @@ describe("PartitionedStrategy limit enforcement (properties)", () => {
 
     fc.assert(
       fc.property(
-        partitions(0),
+        partitionSpecs(0),
         fc.integer({ min: 0, max: 20 }),
         // The default size gives sequences too short to reach the limit.
         fc.array(command, { maxLength: 150, size: "max" }),
-        (configs, initialLimit, commands) => {
-          const strategy = makeStrategy(configs, initialLimit);
+        (specs, initialLimit, commands) => {
+          const strategy = makeStrategy(specs, initialLimit);
           let limit = initialLimit;
           const reserved: Array<{
             context: Context;
             reservation: AllotmentReservation;
           }> = [];
           const committed: Context[] = [];
-          const occupiedBy = (name: Context["partition"]) =>
+          const occupiedBy = (name: ContextName) =>
             reserved.filter((it) => it.context.partition === name).length +
             committed.filter((it) => it.partition === name).length;
 
@@ -123,20 +155,21 @@ describe("PartitionedStrategy limit enforcement (properties)", () => {
             switch (cmd.kind) {
               case "reserve": {
                 const context = { partition: cmd.partition };
+                const own = occupiedBy(cmd.partition);
+                const total = reserved.length + committed.length;
+                const share = expectedShares(specs, limit)[cmd.partition];
+                const state = `${total} slots at limit ${limit}, and ${cmd.partition} has ${own} at share ${share}`;
+
                 const reservation = strategy.tryReserveAllotment(context, {
                   limit,
                   inflight: committed.length,
                 });
-                if (!reservation) break;
-                reserved.push({ context, reservation });
-
-                const total = reserved.length + committed.length;
-                const own = occupiedBy(cmd.partition);
-                const share = shareOf(strategy, cmd.partition);
-                assert.ok(
-                  total <= limit || own <= share,
-                  `${total} slots at limit ${limit}, and ${cmd.partition} has ${own} at share ${share}`,
-                );
+                if (reservation) {
+                  reserved.push({ context, reservation });
+                  assert.ok(total < limit || own < share, `admitted: ${state}`);
+                } else {
+                  assert.ok(own >= share, `refused: ${state}`);
+                }
                 break;
               }
               case "commit":
@@ -170,36 +203,46 @@ describe("PartitionedStrategy limit enforcement (properties)", () => {
   });
 
   /**
-   * The same rule from the outside: calls that overlap, a blocking backlog,
-   * and an async gate over the strategy, as a Redis token bucket is. At a
-   * fixed limit, the rule means that the partitions above their share never
-   * run more calls together than the limit. So one partition alone never
-   * passes the limit.
+   * The first rule from the outside: calls that overlap, a blocking backlog,
+   * and an async gate over the strategy, as a Redis token bucket is. The
+   * scheduler picks the order in which arrivals, gate answers, wakeups and
+   * call ends happen. At a fixed limit, the rule means that the partitions
+   * above their share never run more calls together than the limit. So one
+   * partition alone never passes the limit.
    *
    * It also checks that every call runs in the end, so that the limit is not
    * held by leaving a call in the backlog.
+   *
+   * Not generated here:
+   * - A limit of 0, and a percent of 0. Such calls may never run, so the
+   *   second check does not apply. The property above covers both.
+   * - A limit that changes. The property above covers it for the strategy.
+   *   `Limiter.test.ts` has examples for the limiter.
+   * - Calls that abort or time out while they wait, and gates that throw.
+   *   `Limiter.test.ts` has examples.
    */
   it("holds the limit for overlapping calls, and runs every call", async () => {
-    const ticks = fc.integer({ min: 0, max: 4 });
     const call = fc.record({
-      partition: fc.constantFrom(...NAMES),
-      ticksBeforeArrival: fc.constantFrom(0, 0, 0, 1, 2),
-      gateTicks: ticks,
+      partition: fc.constantFrom(...CONTEXT_NAMES),
       gateRefusals: fc.constantFrom(0, 0, 1, 2),
-      runTicks: ticks,
+      release: fc.constantFrom(
+        "releaseAndRecordSuccess" as const,
+        "releaseAndIgnore" as const,
+        "releaseAndRecordDropped" as const,
+      ),
     });
 
     await fc.assert(
       fc.asyncProperty(
-        partitions(1),
+        fc.scheduler(),
+        partitionSpecs(1),
         fc.integer({ min: 1, max: 12 }),
         fc.array(call, { minLength: 1, maxLength: 40, size: "max" }),
-        async (configs, limit, calls) => {
-          type GatedContext = Context & {
-            gateTicks: number;
-            refusalsLeft: number;
-          };
-          const inner = makeStrategy(configs, limit);
+        async (s, specs, limit, calls) => {
+          type GatedContext = Context & { refusalsLeft: number };
+          const step = (label: string) => s.schedule(Promise.resolve(), label);
+          const shares = expectedShares(specs, limit);
+          const inner = makeStrategy(specs, limit);
           const backlog = new BlockingBacklogRejection<GatedContext, object>({
             backlogSize: Number.POSITIVE_INFINITY,
             backlogTimeout: 60_000,
@@ -213,12 +256,12 @@ describe("PartitionedStrategy limit enforcement (properties)", () => {
               async tryReserveAllotment(context, state) {
                 const reservation = inner.tryReserveAllotment(context, state);
                 if (!reservation) return undefined;
-                await waitTicks(context.gateTicks);
+                await step("gate");
                 if (context.refusalsLeft === 0) return reservation;
                 context.refusalsLeft--;
                 await reservation.cancel();
                 // A bucket wakes the backlog when it expects a refill.
-                setImmediate(() => void backlog.onAllotmentReleased());
+                void step("refill").then(() => backlog.onAllotmentReleased());
                 return undefined;
               },
               onAllotmentReleased: (context) =>
@@ -226,49 +269,45 @@ describe("PartitionedStrategy limit enforcement (properties)", () => {
             },
           });
 
-          const running = { a: 0, b: 0, c: 0 };
+          const running = { a: 0, b: 0, c: 0, unknown: 0 };
           const violations: string[] = [];
           let finished = 0;
+          const cleanup = new AbortController();
           const run = async (it: (typeof calls)[number]) => {
+            await step("arrive");
             const result = await limiter.acquire({
               context: {
                 partition: it.partition,
-                gateTicks: it.gateTicks,
                 refusalsLeft: it.gateRefusals,
               },
+              signal: cleanup.signal,
             });
             assert.ok(result.ok);
             running[it.partition]++;
-            const aboveShare = NAMES.filter(
-              (name) => running[name] > shareOf(inner, name),
+            const aboveShare = CONTEXT_NAMES.filter(
+              (name) => running[name] > shares[name],
             ).reduce((sum, name) => sum + running[name], 0);
             if (aboveShare > limit) violations.push(JSON.stringify(running));
-            await waitTicks(it.runTicks);
+            await step("run");
             running[it.partition]--;
-            await result.value.releaseAndIgnore();
+            await result.value[it.release]();
             finished++;
           };
 
-          const pending: Promise<void>[] = [];
-          for (const it of calls) {
-            await waitTicks(it.ticksBeforeArrival);
-            pending.push(run(it));
+          const outcome = Promise.allSettled(calls.map(run));
+          try {
+            await s.waitIdle();
+            assert.deepEqual(violations, [], `ran above the limit of ${limit}`);
+            assert.equal(finished, calls.length, "a call never ran");
+          } finally {
+            // Clears the backlog timers of stranded calls. Without this, a
+            // failure keeps the process open until they fire.
+            cleanup.abort();
+            await outcome;
           }
-          const outcome = Promise.all(pending);
-          // Fail on a stranded call now, not after the backlog timeout.
-          await Promise.race([outcome, waitTicks(2_000)]);
-          assert.equal(finished, calls.length, "a call never ran");
-          await outcome;
-          assert.deepEqual(violations, [], `ran above the limit of ${limit}`);
         },
       ),
       { numRuns: 200 },
     );
   });
 });
-
-async function waitTicks(count: number): Promise<void> {
-  for (let i = 0; i < count; i++) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-}

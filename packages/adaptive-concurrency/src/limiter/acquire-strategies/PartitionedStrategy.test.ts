@@ -83,6 +83,21 @@ async function acquireOrUndefined<ContextT>(
 }
 
 describe("PartitionedStrategy", () => {
+  // The smallest counterexamples that the property tests found.
+  for (const partition of ["known", "unknown"]) {
+    it(`counts a reservation against the global limit before it commits (${partition} partition)`, () => {
+      const strategy = new PartitionedStrategy<string, "known">({
+        initialLimit: 1,
+        partitions: { known: { percent: 1 } },
+        partitionResolver: (name) => (name === "known" ? name : undefined),
+      });
+      const state = { limit: 1, inflight: 0 };
+
+      assert.ok(strategy.tryReserveAllotment(partition, state));
+      assert.equal(strategy.tryReserveAllotment(partition, state), undefined);
+    });
+  }
+
   it("should allocate limits to partitions based on percentage", async () => {
     const limiter = makePartitionedLimiter<string>({
       limit: new FixedLimit(10),
