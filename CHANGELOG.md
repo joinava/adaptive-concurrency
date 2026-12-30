@@ -9,7 +9,7 @@ The package is pre-1.0, so a minor version bump can contain breaking changes.
 
 Releases before 0.14.0 have no entries; see the git history.
 
-## [0.15.0] - Unreleased
+## [0.15.0] - 2026-12-30
 
 Pairs with `@adaptive-concurrency/redis` 0.4.0 and `@adaptive-concurrency/http`
 0.3.0.
@@ -99,6 +99,16 @@ Pairs with `@adaptive-concurrency/redis` 0.4.0 and `@adaptive-concurrency/http`
   without an allotment and another attempt failed while it ran, `Limiter`
   calls the rejection strategy's `onAllotmentReleased()`, so a blocking
   backlog retries its head.
+- `PartitionedStrategy` counts reserved slots against the global limit, not
+  only against the partition's own limit. Before, acquires that overlapped
+  each saw the others' reserved slots as free. So a burst in one `unbounded`
+  partition, or in the `unknown` partition, could pass the limit without
+  bound.
+- The release methods of `LimitAllotment` no longer wait for the backlog to
+  retry its waiters. Before, a caller that awaited its release waited while
+  the drain retried the waiters one after another. With an acquire strategy
+  that makes a network call, such as the Redis bucket, that added one round
+  trip for each waiter that was admitted.
 
 ## [0.14.0] - 2026-09-16
 

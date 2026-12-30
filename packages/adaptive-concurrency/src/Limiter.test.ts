@@ -71,6 +71,38 @@ function makeFifoBlockingRejection<ContextT>(
   });
 }
 
+/**
+ * An outer gate over an inner strategy, shaped like
+ * `RedisTokenBucketStrategy`: the inner reserves first, then the outer
+ * gate decides, and a denial cancels the inner reservation. The test
+ * resolves each gate decision by hand.
+ */
+function makeGatedStrategy(inner: AcquireStrategy<string>) {
+  const pending: Array<(grant: boolean) => void> = [];
+  const strategy: AcquireStrategy<string> = {
+    async tryReserveAllotment(ctx, state) {
+      const reservation = await inner.tryReserveAllotment(ctx, state);
+      if (!reservation) return undefined;
+      const grant = await new Promise<boolean>((resolve) => {
+        pending.push(resolve);
+      });
+      if (!grant) {
+        await reservation.cancel();
+        return undefined;
+      }
+      return reservation;
+    },
+    onAllotmentReleased: (ctx) => inner.onAllotmentReleased(ctx),
+    onLimitChanged: (oldLimit, newLimit) =>
+      inner.onLimitChanged?.(oldLimit, newLimit),
+  };
+  return { strategy, pending };
+}
+
+async function flush() {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
 describe("Limiter (default SemaphoreStrategy)", () => {
   it("should use limiter capacity until total limit is reached", async () => {
     const limiter = new Limiter<string>({
@@ -628,6 +660,50 @@ describe("Limiter (default SemaphoreStrategy)", () => {
       );
       await b.releaseAndRecordSuccess();
     });
+  });
+
+  describe("release does not wait for the backlog", () => {
+    for (const release of [
+      "releaseAndRecordSuccess",
+      "releaseAndIgnore",
+      "releaseAndRecordDropped",
+    ] as const) {
+      it(`${release} settles while a waiter's retry is still running`, async (t) => {
+        const { strategy, pending } = makeGatedStrategy(
+          new SemaphoreStrategy(1),
+        );
+        const limiter = new Limiter<string>({
+          limit: new FixedLimit(1),
+          acquireStrategy: strategy,
+          allotmentUnavailableStrategy: makeFifoBlockingRejection(),
+        });
+
+        const acquiring = acquireOk(limiter, { context: "first" });
+        await flush();
+        pending.shift()!(true);
+        const first = await acquiring;
+
+        // The waiter never gets an answer from the gate, so the test ends it.
+        const cleanup = new AbortController();
+        const waiter = limiter.acquire({
+          context: "waiter",
+          signal: cleanup.signal,
+        });
+        t.after(async () => {
+          cleanup.abort();
+          await Promise.allSettled([waiter]);
+        });
+        await flush();
+
+        let released = false;
+        void first[release]().then(() => {
+          released = true;
+        });
+        await flush();
+        assert.equal(pending.length, 1, "the release still starts the retry");
+        assert.ok(released, "the release waited for the retry");
+      });
+    }
   });
 
   describe("abort signal", () => {
@@ -1999,38 +2075,6 @@ describe("Limiter (default SemaphoreStrategy)", () => {
 });
 
 describe("Limiter wakes queued waiters when a failed attempt frees capacity", () => {
-  /**
-   * An outer gate over an inner strategy, shaped like
-   * `RedisTokenBucketStrategy`: the inner reserves first, then the outer
-   * gate decides, and a denial cancels the inner reservation. The test
-   * resolves each gate decision by hand.
-   */
-  function makeGatedStrategy(inner: AcquireStrategy<string>) {
-    const pending: Array<(grant: boolean) => void> = [];
-    const strategy: AcquireStrategy<string> = {
-      async tryReserveAllotment(ctx, state) {
-        const reservation = await inner.tryReserveAllotment(ctx, state);
-        if (!reservation) return undefined;
-        const grant = await new Promise<boolean>((resolve) => {
-          pending.push(resolve);
-        });
-        if (!grant) {
-          await reservation.cancel();
-          return undefined;
-        }
-        return reservation;
-      },
-      onAllotmentReleased: (ctx) => inner.onAllotmentReleased(ctx),
-      onLimitChanged: (oldLimit, newLimit) =>
-        inner.onLimitChanged?.(oldLimit, newLimit),
-    };
-    return { strategy, pending };
-  }
-
-  async function flush() {
-    for (let i = 0; i < 20; i++) await Promise.resolve();
-  }
-
   // When the denied caller queues itself, its enqueue starts a drain, which
   // retries the waiter. So the stall shows only when the denied caller does
   // not queue: the backlog is full, or the attempt threw.
